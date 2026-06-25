@@ -1156,8 +1156,23 @@ function SkuOptions:CreateControlFrame()
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
+-- Idempotenter CVar-Schreiber: schreibt (und loggt) nur bei echter Aenderung
+-- gegenueber dem zuletzt angewandten Wert. UpdateSoftTargetingSettings wird vom
+-- 0,25-s-Ticker in SkuMob 4x/s mit "all" aufgerufen, um SoftTargetInteract an
+-- den aktuellen Zielzustand (interactTempDisabled) anzugleichen; ohne Cache
+-- schrieb es dabei ~9 CVars pro Tick neu und flutete das Log. Jetzt No-Op,
+-- solange sich nichts aendert; bei Aenderung genau eine "from->to"-Zeile.
+local tSoftTargetCVarCache = {}
+local function tSetSoftTargetCVar(aName, aValue)
+	aValue = tostring(aValue)
+	if tSoftTargetCVarCache[aName] == aValue then return end
+	local tOld = tSoftTargetCVarCache[aName]
+	SetCVar(aName, aValue)
+	tSoftTargetCVarCache[aName] = aValue
+	dprint("softTarget", aName, { from = tOld, to = aValue })
+end
+
 function SkuOptions:UpdateSoftTargetingSettings(aKey)
-	dprint("UpdateSoftTargetingSettings()", aKey)
 	-- [41.05] SoftTarget-CVars sind im Kampf von Blizzard gesperrt. Schreibzugriffe im
 	-- Kampf erzeugen sonst ADDON_ACTION_BLOCKED und werden ohnehin ignoriert. Daher im
 	-- Kampf ueberspringen (Werte sind eingefroren) und nach Kampfende einmal nachholen.
@@ -1166,22 +1181,21 @@ function SkuOptions:UpdateSoftTargetingSettings(aKey)
 		return
 	end
 	SkuOptions.tSoftTargetDeferred = nil
-	SetCVar("SoftTargetForce", SkuOptions.db.profile[MODULE_NAME].softTargeting.force)
+	tSetSoftTargetCVar("SoftTargetForce", SkuOptions.db.profile[MODULE_NAME].softTargeting.force)
 	-- [41.05] Bugfix "Hardtarget vor Softtarget": beide Zweige setzten frueher
 	-- SoftTargetMatchLocked = 0, die Option hatte also nie Wirkung. Jetzt bei
 	-- aktiviertem matchLocked = 1 (Softtarget folgt dem Hardtarget -> Hardtarget zaehlt).
 	if SkuOptions.db.profile[MODULE_NAME].softTargeting.matchLocked > 0 then
-		SetCVar("SoftTargetMatchLocked", 1)
+		tSetSoftTargetCVar("SoftTargetMatchLocked", 1)
 	else
-		SetCVar("SoftTargetMatchLocked", 0)
+		tSetSoftTargetCVar("SoftTargetMatchLocked", 0)
 	end
 
 	if aKey == "SKU_KEY_ENABLESOFTTARGETINGENEMY" or aKey == "all" then
-		dprint("enemy all")
 		if SkuOptions.db.profile[MODULE_NAME].softTargeting.enemy.enabled == true then
-			SetCVar("SoftTargetEnemy", 3)
+			tSetSoftTargetCVar("SoftTargetEnemy", 3)
 		else
-			SetCVar("SoftTargetEnemy", 0)
+			tSetSoftTargetCVar("SoftTargetEnemy", 0)
 		end
 		if aKey == "SKU_KEY_ENABLESOFTTARGETINGENEMY" and SkuOptions.db.profile[MODULE_NAME].softTargeting.enableDisableOutputInChat == true then
 			if SkuOptions.db.profile[MODULE_NAME].softTargeting.enemy.enabled == true then
@@ -1190,16 +1204,15 @@ function SkuOptions:UpdateSoftTargetingSettings(aKey)
 				print(L["Soft targeting"].." "..L["Enemies"].." "..L["disabled"])
 			end
 		end
-		SetCVar("SoftTargetEnemyArc", SkuOptions.db.profile[MODULE_NAME].softTargeting.enemy.arc)
-		SetCVar("SoftTargetEnemyRange", SkuOptions.db.profile[MODULE_NAME].softTargeting.enemy.range)
+		tSetSoftTargetCVar("SoftTargetEnemyArc", SkuOptions.db.profile[MODULE_NAME].softTargeting.enemy.arc)
+		tSetSoftTargetCVar("SoftTargetEnemyRange", SkuOptions.db.profile[MODULE_NAME].softTargeting.enemy.range)
 	end
 
 	if aKey == "SKU_KEY_ENABLESOFTTARGETINGFRIENDLY" or aKey == "all" then
-		dprint("friend all")
 		if SkuOptions.db.profile[MODULE_NAME].softTargeting.friend.enabled == true then
-			SetCVar("SoftTargetFriend", 3)
+			tSetSoftTargetCVar("SoftTargetFriend", 3)
 		else
-			SetCVar("SoftTargetFriend", 0)
+			tSetSoftTargetCVar("SoftTargetFriend", 0)
 		end
 		if aKey == "SKU_KEY_ENABLESOFTTARGETINGFRIENDLY" and SkuOptions.db.profile[MODULE_NAME].softTargeting.enableDisableOutputInChat == true then
 			if SkuOptions.db.profile[MODULE_NAME].softTargeting.friend.enabled == true then
@@ -1208,16 +1221,15 @@ function SkuOptions:UpdateSoftTargetingSettings(aKey)
 				print(L["Soft targeting"].." "..L["Friends"].." "..L["disabled"])
 			end			
 		end
-		SetCVar("SoftTargetFriendArc", SkuOptions.db.profile[MODULE_NAME].softTargeting.friend.arc)
-		SetCVar("SoftTargetFriendRange", SkuOptions.db.profile[MODULE_NAME].softTargeting.friend.range)
+		tSetSoftTargetCVar("SoftTargetFriendArc", SkuOptions.db.profile[MODULE_NAME].softTargeting.friend.arc)
+		tSetSoftTargetCVar("SoftTargetFriendRange", SkuOptions.db.profile[MODULE_NAME].softTargeting.friend.range)
 	end
 
 	if aKey == "SKU_KEY_ENABLESOFTTARGETINGINTERACT" or aKey == "all" then
-		dprint("inter all")
 		if SkuOptions.db.profile[MODULE_NAME].softTargeting.interact.enabled == true and not SkuMob.interactTempDisabled then
-			SetCVar("SoftTargetInteract", 3)
+			tSetSoftTargetCVar("SoftTargetInteract", 3)
 		else
-			SetCVar("SoftTargetInteract", 0)
+			tSetSoftTargetCVar("SoftTargetInteract", 0)
 		end
 		if aKey == "SKU_KEY_ENABLESOFTTARGETINGINTERACT" and SkuOptions.db.profile[MODULE_NAME].softTargeting.enableDisableOutputInChat == true then
 			if SkuOptions.db.profile[MODULE_NAME].softTargeting.interact.enabled == true then
@@ -1226,8 +1238,8 @@ function SkuOptions:UpdateSoftTargetingSettings(aKey)
 				print(L["Soft targeting"].." "..L["Interact"].." "..L["disabled"])
 			end
 		end
-		SetCVar("SoftTargetInteractArc", SkuOptions.db.profile[MODULE_NAME].softTargeting.interact.arc)
-		SetCVar("SoftTargetInteractRange", SkuOptions.db.profile[MODULE_NAME].softTargeting.interact.range)
+		tSetSoftTargetCVar("SoftTargetInteractArc", SkuOptions.db.profile[MODULE_NAME].softTargeting.interact.arc)
+		tSetSoftTargetCVar("SoftTargetInteractRange", SkuOptions.db.profile[MODULE_NAME].softTargeting.interact.range)
 	end
 end
 
@@ -1416,8 +1428,24 @@ function SkuOptions:CreateMainFrame()
 		end
 
 		if SkuOptions:SkuKeyBindsMatchKey(a, "SKU_KEY_DEBUGMODE") then
-			Sku.debug = Sku.debug == false
-			print("Debug:", Sku.debug)
+			-- Cycle: off -> log only -> print only -> print+log -> off.
+			-- Announced via voice (not chat) so it doesn't depend on TTS reading
+			-- the chat frame.
+			local d = Sku.debug or {}
+			local tWasLog = d.log
+			local tState
+			if not d.print and not d.log then
+				d.print, d.log, tState = false, true, "Debug log only"
+			elseif d.log and not d.print then
+				d.print, d.log, tState = true, false, "Debug print only"
+			elseif d.print and not d.log then
+				d.print, d.log, tState = true, true, "Debug print and log"
+			else
+				d.print, d.log, tState = false, false, "Debug off"
+			end
+			Sku.debug = d
+			if d.log and not tWasLog and Sku.DebugLogMark then Sku:DebugLogMark("log enabled (keybind)") end
+			SkuOptions.Voice:OutputString(tState, true, true, 0.3, true)
 		end
 	
 		if SkuOptions:SkuKeyBindsMatchKey(a, "SKU_KEY_ROLLNEED") then
@@ -1778,6 +1806,19 @@ function SkuOptions:CreateMainFrame()
 				tNewMenuEntry.BuildChildren = function(self)
 					SkuAuras:MenuBuilder(tNewMenuEntry)
 				end
+
+				-- Spieloptionen: Blizzards eingebaute Spieloptionen (modernes
+				-- Settings-System, sonst nur per Escape-Menue erreichbar) ueber
+				-- Skus Menue zugaenglich. Logik in SkuCore/gameOptions.lua.
+				local tGameOptTitle = (GetLocale and GetLocale() == "deDE") and "Spieloptionen" or "Game Options"
+				local tNewMenuEntry = SkuOptions:InjectMenuItems(SkuOptions.Menu, {tGameOptTitle}, SkuGenericMenuItem)
+				tNewMenuEntry.dynamic = true
+				tNewMenuEntry.BuildChildren = function(self)
+					if SkuCore and SkuCore.GameOptionsMenuBuilder then
+						SkuCore:GameOptionsMenuBuilder(self)
+					end
+				end
+
 				-- ============================================================
 				-- MENUE 7: BARRIEREFREIHEIT  (Umbau gemaess "Konzept Menue 7")
 				--   7.1 Platzhalter, 7.2 Platzhalter, 7.3 Video-Optionen
@@ -3627,6 +3668,48 @@ function SkuOptions:ApplyFilter(aFilterstring)
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
+-- Live-filter support for menus whose children grow while a first-letter filter
+-- is active (currently the Auction House results list). ApplyFilter snapshots
+-- the unfiltered list into the file-local tOldChildren and shows a filtered
+-- subset; these helpers let such a menu append new nodes into that base and
+-- refresh the visible filtered subset in place, WITHOUT moving the cursor or
+-- re-announcing — so the filter stays live as results stream in, and clearing
+-- it later still reveals everything. (Additive: ApplyFilter/ClearFilter are
+-- unchanged; other filterable menus are unaffected.)
+function SkuOptions:GetActiveFilterBase()
+	if tOldChildren ~= false and SkuOptions.Filterstring and string.len(SkuOptions.Filterstring) > 1 then
+		return tOldChildren
+	end
+	return nil
+end
+
+function SkuOptions:RefreshActiveFilterView(aParent)
+	if tOldChildren == false or not (SkuOptions.Filterstring and string.len(SkuOptions.Filterstring) > 1) then
+		return
+	end
+	local tFilterstringLower = slower(SkuOptions.Filterstring)
+	local tChildrenFiltered = {}
+	-- Keep the existing "Filter;..." header (element 1 of the current view).
+	if aParent.children and aParent.children[1] then
+		table.insert(tChildrenFiltered, aParent.children[1])
+	end
+	for x = 1, #tOldChildren do
+		local tHayStack = slower(tOldChildren[x].name)
+		tHayStack = string.gsub(tHayStack, L["OBJECT"]..";%d+;", L["OBJECT"]..";")
+		tHayStack = string.gsub(tHayStack, ";", " ")
+		tHayStack = string.gsub(tHayStack, "#", " ")
+		if string.find(tHayStack, tFilterstringLower) then
+			table.insert(tChildrenFiltered, tOldChildren[x])
+		end
+	end
+	for x = 1, #tChildrenFiltered do
+		tChildrenFiltered[x].next = tChildrenFiltered[x + 1] or nil
+		tChildrenFiltered[x].prev = tChildrenFiltered[x - 1] or nil
+	end
+	aParent.children = tChildrenFiltered
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
 function SkuOptions:OnEnable()
 	--dprint("SkuOptions OnEnable")
 	if SkuCore.inCombat == true then
@@ -4209,11 +4292,9 @@ function SkuStepBackAndRefresh()
 				local tAnchor = tFindAttachedAncestor(SkuOptions.currentMenuPosition)
 				if tAnchor then
 					SkuOptions.currentMenuPosition = tAnchor
-					if SkuErrorLog and SkuErrorLog.Log then
-						SkuErrorLog:Log("menu.reanchor",
+					dprint("menu.reanchor",
 							"orphan after action — re-anchored to ancestor",
 							{ anchor = tostring(tAnchor.name or tAnchor.textFirstLine or "?") })
-					end
 				end
 			end
 

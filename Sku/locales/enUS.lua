@@ -5,8 +5,9 @@ Instructions for translators:
 	- don't replace semicolons by spaces
 ]]
 
-local L = LibStub("AceLocale-3.0"):NewLocale("Sku", "enUS", true)	
+local L = LibStub("AceLocale-3.0"):NewLocale("Sku", "enUS", true)
 if not L then return end
+L["%s von %s Seiten durchsucht"] = "%s of %s pages scanned"
 L[" ("]  = " (" --
 L[" (for 1 item)"] = " for 1 item"
 L[" (Redirected from "] = " (Redirected from "
@@ -26,12 +27,15 @@ L[" hat eine Einladung angefordert. Mit /sku invite einladen."]  = " has request
 L[" ice cream"] = " some ice cream"
 L[" invalid. canceled."] = " invalid. canceled."
 L[" kaufen? Eingabe Ja, Escape Nein."]  = " buy? Enter Yes, Escape No." --
+L["Eingabe zum Kaufen, Escape zum Abbrechen"]  = "Enter to buy, Escape to cancel" --
+L["Eingabe zum Bieten, Escape zum Abbrechen"]  = "Enter to bid, Escape to cancel" --
 L[" Level "]  = " level " --
 L[" mal "]  = " times " --
 L[" Minuten"]  = " Minutes" --
 L[" Nur Kauf "]  = "  only Buy " --
 L[" ok "]  = " ok " --
 L[" Prozent ("]  = " Percent (" --
+L[" Prozent"]  = " percent" --
 L[" rot "]  = " Red " --
 L[" Sekunden"]  = " Seconds" --
 L[" stück wirklich "]  = " items " --
@@ -149,7 +153,9 @@ L["Abgabe"] = "Delivery"
 L["abgebrochen Nicht geboten"]  = "canceled No bid" --
 L["Bestätigung veraltet, Kauf abgebrochen"] = "Confirmation expired, purchase canceled"
 L["Auktion nicht mehr an dieser Stelle, Kauf abgebrochen"] = "Auction no longer at this position, purchase canceled"
+L["Auktion vergriffen"] = "Auction sold out"
 L["Server hat den Kauf nicht bestätigt, bitte erneut versuchen"] = "Server did not confirm the purchase, please try again"
+L["Liste lädt noch, bitte gleich erneut Eingabe zum Kaufen"] = "List still loading, press Enter to buy again in a moment"
 L["Scan noch nicht möglich, bitte kurz warten"] = "Scan not possible yet, please wait a moment"
 L["Abgeschlossen"]  = "Completed" --
 L["Ablehnen"] = "Reject"--verb
@@ -1631,6 +1637,7 @@ L["Nicht möglich, volle Abfrage läuft"]  = "Not possible, full query running" 
 L["nicht sichtbar"]  = "not visible" --
 L["nicht umbenannt"]  = "not renamed" --
 L["Nicht verkaufbar"] = "Can not be sold"
+L["Einstellen fehlgeschlagen"]  = "Posting failed, nothing listed" --
 L["Nichts"]  = "Nothing" --
 L["nichts"]  = "Nothing" --
 L["Night Elf"] = "Night Elf"

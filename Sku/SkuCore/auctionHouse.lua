@@ -1,4 +1,32 @@
-﻿---------------------------------------------------------------------------------------------------------------------------------------
+﻿-- ===========================================================================
+-- auctionHouse.lua — Sku Auction House feature (TBC Anniversary, legacy AH API)
+-- ---------------------------------------------------------------------------
+-- TABLE OF CONTENTS   (search for "SECTION n" to jump to a section)
+--   SECTION 1 — Locals, constants & shared state
+--   SECTION 2 — Session lifecycle & AH open/close events
+--   SECTION 3 — Buying & bidding
+--   SECTION 4 — Voice, formatting & dialog helpers
+--   SECTION 5 — Strategy buy
+--   SECTION 6 — Menu builders
+--   SECTION 7 — Result list building
+--   SECTION 8 — Scanner / query engine & auction result events
+--   SECTION 9 — Price data & history
+-- ---------------------------------------------------------------------------
+-- Ordering note: this is a single deliberately-sectioned file. A few file-local
+-- upvalues constrain the order — keep these invariants when moving code:
+--   * SECTION 1 (shared locals) must stay first.
+--   * SECTION 3 defines _ABBuyGiveUp / AuctionBuyConfirm, used by the buy
+--     result handler in SECTION 8 — SECTION 3 must precede SECTION 8.
+--   * SECTION 4 defines Median, used by the price history in SECTION 9 —
+--     SECTION 4 must precede SECTION 9.
+-- ===========================================================================
+
+-- ===========================================================================
+-- SECTION 1 — LOCALS, CONSTANTS & SHARED STATE
+-- Module names, the field-index maps (tQAIindex / tAIDIndex), sort modes,
+-- scan/ticker tunables, the Query* scanner state and the result/history DBs.
+-- ===========================================================================
+---------------------------------------------------------------------------------------------------------------------------------------
 local MODULE_NAME, MODULE_PART = "SkuCore", "AuctionHouse"  
 local L = Sku.L
 local _G = _G
@@ -6,6 +34,16 @@ local _G = _G
 SkuCore = SkuCore or LibStub("AceAddon-3.0"):NewAddon("SkuCore", "AceConsole-3.0", "AceEvent-3.0")
 
 local mfloor = math.floor
+
+-- Münz-Helfer: Kupfer <-> Gold/Silber/Kupfer. 1 Gold = 100 Silber = 10000 Kupfer.
+-- Ersetzt die früher mehrfach von Hand ausgeschriebene Auf-/Zerlegung.
+local function SplitCoin(aCopper)
+   aCopper = aCopper or 0
+   return mfloor(aCopper / 10000), mfloor((aCopper % 10000) / 100), aCopper % 100
+end
+local function CombineCoin(aGold, aSilver, aCopper)
+   return (aGold or 0) * 10000 + (aSilver or 0) * 100 + (aCopper or 0)
+end
 
 local tFilterInventoryTypeToGetItemInventoryTypeByID = {
 	[1] = 1,
@@ -84,8 +122,21 @@ SkuCore.QueryCurrentType = ""
 SkuCore.QueryCurrentPage = nil
 SkuCore.QueryMaxPage = nil
 SkuCore.QueryData = {}
-SkuCore.QueryRunning = false
+-- Scanner state machine (see AuctionScanSetState in SECTION 8).
+--   state ∈ { "idle", "waiting", "paging" }
+--   mode  ∈ { "browse", "buy", "getAll" }  (nil while idle)
+-- Replaces the former QueryRunning / QueryWaitingPage booleans.
+SkuCore.AuctionScan = SkuCore.AuctionScan or { state = "idle", mode = nil }
 SkuCore.QueryCallback = nil
+-- Wenn true: nur die angeforderte Seite holen, NICHT weiterblättern (Strategiekauf).
+SkuCore.QuerySinglePage = nil
+-- Gestückelter getAll-Ingest (siehe AuctionFullScanProcessChunk): die getAll-
+-- Antwort liefert ALLE Auktionen des Realms in EINEM Event (mehrere Tausend
+-- Zeilen). Sie in einem Durchlauf zu lesen fror den Client ein. Wir lesen sie
+-- stattdessen in FULLSCAN_CHUNK-Blöcken pro Frame, vom OnUpdate-Ticker getrieben.
+-- nil, wenn gerade kein Komplettscan verarbeitet wird.
+SkuCore.FullScanIngest = nil
+local FULLSCAN_CHUNK = 250
 SkuCore.QueryBuyData = nil
 SkuCore.QueryBuyType = nil
 SkuCore.QueryBuyAmount = nil
@@ -98,10 +149,14 @@ local BidDB = {}
 local OwnDB = {}
  AuctionDBHistory = {}
 
-local HistoryMaxValues = 500
-
 local OnEnterAllFlag = nil
 
+-- ===========================================================================
+-- SECTION 2 — SESSION LIFECYCLE & AH OPEN/CLOSE EVENTS
+-- OnInitialize registers the AH events and creates the scan/serialize ticker
+-- (OnUpdate watchdog for both getAll and paged scans). OnLogin restores the
+-- saved price history. AUCTION_HOUSE_SHOW/CLOSED handle entering/leaving an AH.
+-- ===========================================================================
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AuctionHouseOnInitialize()
    SkuCore:RegisterEvent("AUCTION_HOUSE_SHOW")
@@ -114,6 +169,9 @@ function SkuCore:AuctionHouseOnInitialize()
    local tFullScanElapsed = 0
    local tPagedScanElapsed = 0    -- Watchdog für paginierte Suchen
    local tPagedStallTime   = 0    -- Wie lange schon Server nicht geantwortet
+   local tFilterAnnounceElapsed = 0 -- 10-s-Takt für die Filter-Fortschrittsansage
+   local tFullScanWorkElapsed = 0   -- verstrichene Zeit der getAll-Arbeitsphase
+   local tFullScanSpeak       = 0   -- 10-s-Takt für die getAll-Fortschrittsansage
    local tFrame = CreateFrame("Button", "SkuCoreSecureTabButtonAuctions", _G["UIParent"], "SecureActionButtonTemplate")
    tFrame:SetSize(1, 1)
    tFrame:SetPoint("TOPLEFT", _G["UIParent"], "TOPLEFT", 0, 0)
@@ -122,8 +180,51 @@ function SkuCore:AuctionHouseOnInitialize()
       if SkuCore.AuctionHouseOpen == false then
          return
       end
+
+      -- Läuft der gestückelte getAll-Ingest, dann pro Frame EINEN Block
+      -- verarbeiten (anti-freeze) und sonst nichts tun, bis er fertig ist. Die
+      -- 25-%-Ansagen macht der Chunk-Prozessor selbst.
+      if SkuCore.FullScanIngest and SkuCore.FullScanIngest.active then
+         SkuCore:AuctionFullScanProcessChunk()
+         return
+      end
+
       tTime = tTime + time
-      if SkuCore.QueryRunning == true or SkuCore.QuerySerializeRunning == true then
+
+      -- Filter-Fortschrittsansage etwa alle 10 s. Eigener Akkumulator, weil die
+      -- Branches unten tTime zurücksetzen / früh zurückkehren. Die Bedingungen
+      -- (Filter aktiv, 0 Treffer, paginierter Scan läuft, Nutzer auf der Liste)
+      -- prüft AuctionAnnounceFilterProgress selbst.
+      tFilterAnnounceElapsed = tFilterAnnounceElapsed + time
+      if tFilterAnnounceElapsed >= 10 then
+         tFilterAnnounceElapsed = 0
+         pcall(function() SkuCore:AuctionAnnounceFilterProgress() end)
+      end
+
+      -- Komplettscan-Arbeitsphasen OHNE Prozentangabe: auf die getAll-Antwort
+      -- des Servers warten (1-2 min auf Anniversary) bzw. die DB serialisieren.
+      -- Statt des früheren Dauer-Pieptons alle 10 s die verstrichene Zeit ansagen.
+      -- Die Ingest-Phase (mit 25-%-Ansagen) ist oben schon abgefangen.
+      local tScanWorking = SkuCore.QuerySerializeRunning == true
+         or (SkuCore.AuctionScan.state ~= "idle"
+             and SkuCore.QueryData[tQAIindex.getAll] == true)
+      if tScanWorking then
+         tFullScanWorkElapsed = tFullScanWorkElapsed + time
+         tFullScanSpeak = tFullScanSpeak + time
+         if tFullScanSpeak >= 10 then
+            tFullScanSpeak = tFullScanSpeak - 10
+            pcall(function()
+               SkuOptions.Voice:OutputStringBTtts(
+                  L["full scan"]..", "..math.floor(tFullScanWorkElapsed)..L[" Sekunden"],
+                  false, true, 0.2, nil, nil, nil, 2)
+            end)
+         end
+      else
+         tFullScanWorkElapsed = 0
+         tFullScanSpeak = 0
+      end
+
+      if SkuCore.AuctionScan.state ~= "idle" or SkuCore.QuerySerializeRunning == true then
          if SkuCore.QueryData[tQAIindex.getAll] == true or SkuCore.QuerySerializeRunning == true then
             if tTime < SkuCore.AuctionTickerWaitFull then return end
 
@@ -144,12 +245,8 @@ function SkuCore:AuctionHouseOnInitialize()
                tFullScanElapsed = tFullScanElapsed + tTime
                if tFullScanElapsed > 600 then
                   tFullScanElapsed = 0
-                  if SkuErrorLog and SkuErrorLog.Log then
-                     pcall(function()
-                        SkuErrorLog:Log("auction.scan", "watchdog: getAll timeout 600s", {})
-                     end)
-                  end
-                  SkuCore:AuctionHouseResetQuery(true)
+                  dprint("auction.scan", "watchdog: getAll timeout 600s")
+                  SkuCore:AuctionScanFinish("watchdog: getAll timeout", true)
                   tTime = 0
                   return
                end
@@ -157,7 +254,8 @@ function SkuCore:AuctionHouseOnInitialize()
                tFullScanElapsed = 0
             end
 
-            SkuOptions.Voice:OutputStringBTtts("sound-notification24", false, true)--24
+            -- (Früher: Dauer-Piepton hier. Ersetzt durch die 10-s-Sprachansage
+            -- oben; dieser Zweig hält nur noch den getAll-Watchdog am Laufen.)
             tTime = 0
          else
             tFullScanElapsed = 0
@@ -178,11 +276,8 @@ function SkuCore:AuctionHouseOnInitialize()
                local ok, err = pcall(function()
                   SkuCore:AuctionHouseStartQuery(true)
                end)
-               if not ok and SkuErrorLog and SkuErrorLog.Log then
-                  pcall(function()
-                     SkuErrorLog:Log("auction.scan", "paged StartQuery failed",
-                        { err = tostring(err or "") })
-                  end)
+               if not ok then
+                  dprint("auction.scan", "paged StartQuery failed", { err = tostring(err or "") })
                end
                if SkuOptions.currentMenuPosition
                   and SkuOptions.currentMenuPosition.name == L["Warten"] then
@@ -190,14 +285,10 @@ function SkuCore:AuctionHouseOnInitialize()
                end
             elseif tPagedStallTime > 60 then
                -- Server liefert seit 60 s keine Bereitschaft mehr.
-               if SkuErrorLog and SkuErrorLog.Log then
-                  pcall(function()
-                     SkuErrorLog:Log("auction.scan", "watchdog: paged stall 60s", {
-                        page = SkuCore.QueryData and SkuCore.QueryData[tQAIindex.page],
-                     })
-                  end)
-               end
-               SkuCore:AuctionHouseResetQuery(true)
+               dprint("auction.scan", "watchdog: paged stall 60s", {
+                  page = SkuCore.QueryData and SkuCore.QueryData[tQAIindex.page],
+               })
+               SkuCore:AuctionScanFinish("watchdog: paged stall", true)
                tPagedScanElapsed = 0
                tPagedStallTime   = 0
                tTime = 0
@@ -208,12 +299,8 @@ function SkuCore:AuctionHouseOnInitialize()
             -- gegen unerwartete Server-Hänger. Realistisch laufen
             -- normale paginierte Suchen in unter 30 s durch.
             if tPagedScanElapsed > 180 then
-               if SkuErrorLog and SkuErrorLog.Log then
-                  pcall(function()
-                     SkuErrorLog:Log("auction.scan", "watchdog: paged total 180s", {})
-                  end)
-               end
-               SkuCore:AuctionHouseResetQuery(true)
+               dprint("auction.scan", "watchdog: paged total 180s")
+               SkuCore:AuctionScanFinish("watchdog: paged total", true)
                tPagedScanElapsed = 0
                tPagedStallTime   = 0
             end
@@ -246,240 +333,11 @@ function SkuCore:AuctionHouseOnLogin()
    SkuOptions.db.factionrealm[MODULE_NAME].First31_13Load = true
 end
 
----------------------------------------------------------------------------------------------------------------------------------------
--- Auction Buy Confirmation State Machine
----------------------------------------------------------------------------------------------------------------------------------------
--- Steuert die Bestätigungssequenz beim Auktionshaus-Kauf. Garantiert,
--- dass exakt EINE Bestätigung gleichzeitig aktiv ist (per Generation-
--- Counter), und cancelt alles bei AH-Schließen, ESC oder neuer Match.
--- Pending-State und alle laufenden Timer-Handles werden zentral
--- gehalten, damit nach AH-Schließen keine verspäteten Closures feuern
--- können (das hat in v40.01y die "Geister-Bestätigungen" verursacht).
-
-SkuCore.AuctionBuy = SkuCore.AuctionBuy or {
-   generation = 0,
-   pending    = nil,
-   timers     = {},
-}
-
-local function _ABLog(action, payload)
-   if SkuErrorLog and SkuErrorLog.Log then
-      pcall(function()
-         SkuErrorLog:Log("auction.buy", action, payload or {})
-      end)
-   end
-end
-
-local function _ABTrack(timer)
-   if timer then
-      table.insert(SkuCore.AuctionBuy.timers, timer)
-   end
-   return timer
-end
-
-function SkuCore:AuctionBuyCancel()
-   local AB = SkuCore.AuctionBuy
-   for i = 1, #AB.timers do
-      local t = AB.timers[i]
-      if t and t.Cancel then pcall(t.Cancel, t) end
-   end
-   AB.timers     = {}
-   AB.pending    = nil
-   AB.generation = AB.generation + 1
-   _ABLog("ABCancel", { newGeneration = AB.generation })
-end
-
-local function _ABFinalizeAllBought()
-   SkuCore.QueryBuyData   = nil
-   SkuCore.QueryBuyType   = nil
-   SkuCore.QueryBuyAmount = nil
-   SkuCore.QueryBuyBought = nil
-   SkuCore:AuctionHouseResetQuery()
-   -- Nil-safe Menü-Hochnavigation.
-   pcall(function()
-      local n = SkuOptions and SkuOptions.currentMenuPosition
-      for _ = 1, 4 do
-         if not (n and n.parent) then break end
-         n = n.parent
-      end
-      if n and n.OnSelect then n:OnSelect() end
-   end)
-   _ABTrack(C_Timer.NewTimer(0.65, function()
-      if SkuOptions and SkuOptions.VocalizeCurrentMenuName then
-         pcall(SkuOptions.VocalizeCurrentMenuName, SkuOptions)
-      end
-      SkuOptions.Voice:OutputStringBTtts(L["Fertig. Alle gekauft"], false, true, 0.1, nil, nil, nil, 1)
-   end))
-end
-
-local function _ABContinueOrFinish()
-   if not SkuCore.QueryBuyData then return end -- AH dazwischen geschlossen
-   SkuCore.QueryBuyBought = SkuCore.QueryBuyBought + 1
-   if SkuCore.QueryBuyBought < SkuCore.QueryBuyAmount then
-      SkuCore:AuctionHouseStartQuery(
-         nil,
-         "AUCTION_ITEM_LIST_UPDATE",
-         SkuCore.QueryBuyData.query[1],
-         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin,
-         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax,
-         0,
-         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable,
-         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality,
-         false, true,
-         SkuCore.QueryBuyData.query[9],
-         function() end
-      )
-   else
-      _ABFinalizeAllBought()
-   end
-end
-
-function SkuCore:AuctionBuyConfirm(x, tCurrentResult)
-   local AB = SkuCore.AuctionBuy
-   -- Neue Match → alte Bestätigung verwerfen, Generation hochziehen.
-   SkuCore:AuctionBuyCancel()
-   AB.generation = AB.generation + 1
-   local thisGen = AB.generation
-
-   local tType      = SkuCore.QueryBuyType
-   local tItemName  = tCurrentResult[1]
-   local tItemCount = tCurrentResult[3]
-   local tExpItemId = tCurrentResult[17]
-   local tExpBuyout = tCurrentResult[10]
-   local tExpCount  = tCurrentResult[3]
-   local tBidAmount = (tType == 1)
-      and (tCurrentResult[8] + tCurrentResult[9])
-      or  (tCurrentResult[10])
-
-   AB.pending = {
-      gen       = thisGen,
-      x         = x,
-      type      = tType,
-      itemName  = tItemName,
-      itemCount = tItemCount,
-      expItemId = tExpItemId,
-      expBuyout = tExpBuyout,
-      expCount  = tExpCount,
-      bidAmount = tBidAmount,
-   }
-   _ABLog("ABStart", {
-      gen = thisGen, x = x, type = tType,
-      itemId = tExpItemId, buyout = tExpBuyout,
-      count = tExpCount, bidAmount = tBidAmount,
-   })
-
-   -- Bewusst gehaltene 1s-Pause: Sapi soll erst den ankündigenden Satz
-   -- fertigsprechen, bevor das Bestätigungsfenster aufgeht.
-   _ABTrack(C_Timer.NewTimer(1, function()
-      -- Zwischen-Cancel (AH zu / ESC / neue Match) → nichts tun.
-      if AB.pending == nil or AB.pending.gen ~= thisGen then
-         _ABLog("ABStart aborted before show", { gen = thisGen, currentGen = AB.generation })
-         return
-      end
-
-      local tPrompt
-      if tType == 1 then
-         tPrompt = L["Gebot "]..(SkuCore.QueryBuyBought + 1)..L[" von "]..SkuCore.QueryBuyAmount..": "..tItemName.." "..tItemCount..L[" stück wirklich "]..SkuGetCoinText(tBidAmount, false, true)..L[" bieten? Eingabe Ja, Escape Nein"]
-      else
-         tPrompt = L["Kauf "]..(SkuCore.QueryBuyBought + 1)..L[" von "]..SkuCore.QueryBuyAmount..": "..tItemName.." "..tItemCount..L[" stück wirklich für "]..SkuGetCoinText(tBidAmount, false, true)..L[" kaufen? Eingabe Ja, Escape Nein."]
-      end
-
-      SkuCore:ConfirmButtonShow(tPrompt,
-         -- ===== OK-Pfad — exakt wie Vorlage =====
-         -- Inline-Closure, direkter PlaceAuctionBid-Aufruf, kein
-         -- SecureActionButton-Umweg. Auf Anniversary 2.5.5 wurde
-         -- der direkte Lua-Aufruf nachweislich vom Server akzeptiert
-         -- (Vorlage funktioniert genau so), während der SAB-/run-
-         -- macrotext-Pfad strikter geprüft und konsistent verworfen
-         -- wurde.
-         function(self)
-            local p = SkuCore.AuctionBuy.pending
-            if not p or p.gen ~= thisGen then
-               _ABLog("ABOnAccept stale", { gen = thisGen, currentGen = SkuCore.AuctionBuy.generation })
-               SkuOptions.Voice:OutputStringBTtts(L["Bestätigung veraltet, Kauf abgebrochen"], true, true, 0.1, nil, nil, nil, 1)
-               return
-            end
-            -- Re-Validierung: ist Index x noch dieselbe Auktion?
-            local rNow = {GetAuctionItemInfo("list", p.x)}
-            local stillValid = rNow[17] == p.expItemId
-                           and rNow[10] == p.expBuyout
-                           and rNow[3]  == p.expCount
-            if not stillValid then
-               _ABLog("BID call (stale)", {
-                  gen = p.gen, x = p.x, bidAmount = p.bidAmount,
-                  nowItemId = rNow[17], expItemId = p.expItemId,
-                  nowBuyout = rNow[10], expBuyout = p.expBuyout,
-                  nowCount  = rNow[3],  expCount  = p.expCount,
-               })
-               SkuOptions.Voice:OutputStringBTtts(
-                  L["Auktion nicht mehr an dieser Stelle, Kauf abgebrochen"],
-                  true, true, 0.1, nil, nil, nil, 1)
-               SkuCore.AuctionBuy.pending = nil
-               return
-            end
-            -- Snapshot der Read-APIs für die nachträgliche
-            -- Money-Diff-Verifikation (Sapi-Feedback bei Fehlschlag).
-            local tMoneyBefore = (type(GetMoney) == "function") and GetMoney() or 0
-            local tGenForLog   = p.gen
-            local tBidForLog   = p.bidAmount
-            -- *** Vorlage-Pfad: synchron, direkt, kein pcall, kein
-            -- SAB. Genau diese Form hat in der Vorlage zuverlässig
-            -- gekauft. ***
-            PlaySound(89)
-            PlaceAuctionBid("list", p.x, p.bidAmount)
-            _ABLog("BID call", {
-               gen = tGenForLog, x = p.x, type = p.type,
-               bidAmount = tBidForLog,
-               listSize = GetNumAuctionItems("list"),
-               stillValid = true,
-               moneyBefore = tMoneyBefore,
-            })
-            dprint('PlaceAuctionBid("list"', p.x, tBidForLog)
-            -- 2 s nach dem Call den Server-Erfolg verifizieren.
-            _ABTrack(C_Timer.NewTimer(2, function()
-               local mAfter = (type(GetMoney) == "function") and GetMoney() or 0
-               local mDiff = tMoneyBefore - mAfter
-               local serverAccepted = (mDiff >= tBidForLog)
-               _ABLog("PlaceAuctionBid money diff", {
-                  gen          = tGenForLog,
-                  moneyBefore  = tMoneyBefore,
-                  moneyAfter   = mAfter,
-                  diff         = mDiff,
-                  expectedDiff = tBidForLog,
-                  success      = serverAccepted,
-               })
-               if not serverAccepted then
-                  SkuOptions.Voice:OutputStringBTtts(
-                     L["Server hat den Kauf nicht bestätigt, bitte erneut versuchen"],
-                     true, true, 0.1, nil, nil, nil, 1)
-               end
-            end))
-            -- Pending konsumiert.
-            SkuCore.AuctionBuy.pending = nil
-            _ABTrack(C_Timer.NewTimer(1, _ABContinueOrFinish))
-         end,
-         -- Cancel-Pfad — ESC.
-         function()
-            _ABLog("ABOnCancel", { gen = thisGen })
-            dprint("abgebrochen Nicht geboten", x, tBidAmount)
-            SkuOptions.Voice:OutputStringBTtts(L["abgebrochen Nicht geboten"], true, true, 0.1, nil, nil, nil, 1)
-            SkuCore:AuctionBuyCancel()
-         end
-      )
-      PlaySound(88)
-      SkuOptions.Voice:OutputStringBTtts(tPrompt, true, true, 0.1, nil, nil, nil, 1)
-   end))
-end
-
----------------------------------------------------------------------------------------------------------------------------------------
-function SkuCore:AUCTION_HOUSE_CLOSED()
-   SkuCore:AuctionBuyCancel()
-   SkuCore:AuctionHouseResetQuery()
-   SkuCore.AuctionHouseOpen = false
-   -- Strategiekauf zurücksetzen bei AH-Schließung
-   SkuCore.StratBuyConfig = {}
-end
-
+-- ---------------------------------------------------------------------------
+-- AH open/close session events (fire when the player opens / leaves an AH NPC).
+-- Kept here with the lifecycle hooks; the result-stream events
+-- (AUCTION_*_LIST_UPDATE) live with the scanner in SECTION 8.
+-- ---------------------------------------------------------------------------
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AUCTION_HOUSE_SHOW()
    -- this is a temp fix to avoid some blizzard bug
@@ -501,6 +359,1007 @@ function SkuCore:AUCTION_HOUSE_SHOW()
    end)
 end
 
+---------------------------------------------------------------------------------------------------------------------------------------
+function SkuCore:AUCTION_HOUSE_CLOSED()
+   SkuCore:AuctionBuyCancel()
+   SkuCore:AuctionScanFinish("AH closed")
+   -- Kauf-Fehler-/Leerzähler beim Schließen zurücksetzen, damit kein alter
+   -- Zählerstand in einen späteren AH-Besuch übergreift.
+   SkuCore.AuctionBuy.failCount = 0
+   SkuCore.QueryBuyEmptyWaits = 0
+   SkuCore.AuctionHouseOpen = false
+   -- Strategiekauf zurücksetzen bei AH-Schließung. Früher hat das eine eigene
+   -- AUCTION_HOUSE_CLOSED-Registrierung am SkuStratBuyFrame erledigt; die ist
+   -- entfallen, daher hier mit aufräumen: laufenden Lauf stoppen + Config leeren.
+   if SkuCore.StratBuy then
+      SkuCore.StratBuy.active = false
+      -- Warte-Ticker + Such-Poll-Frame stoppen, bevor wir StratBuy verwerfen —
+      -- sonst feuert der Ticker leer weiter bzw. der Poll-Frame setzt noch eine
+      -- Query ab, nachdem das AH schon zu ist.
+      SkuCore:StrategyBuyStopTimers(SkuCore.StratBuy)
+      SkuCore.StratBuy = nil
+   end
+   SkuCore.StratBuyConfig = {}
+end
+
+-- ===========================================================================
+-- SECTION 3 — BUYING & BIDDING
+-- Buy-confirm state machine (AuctionBuy + _AB* helpers) and the shared
+-- keypress buy (AuctionSecureBuy + _ASB*, AuctionArmKeypressBid,
+-- AuctionBuyConfirm). PlaceAuctionBid is hardware-event gated; see notes below.
+-- ===========================================================================
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Auction Buy Confirmation State Machine
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Steuert die Bestätigungssequenz beim Auktionshaus-Kauf. Garantiert,
+-- dass exakt EINE Bestätigung gleichzeitig aktiv ist (per Generation-
+-- Counter), und cancelt alles bei AH-Schließen, ESC oder neuer Match.
+-- Pending-State und alle laufenden Timer-Handles werden zentral
+-- gehalten, damit nach AH-Schließen keine verspäteten Closures feuern
+-- können (das hat in v40.01y die "Geister-Bestätigungen" verursacht).
+
+SkuCore.AuctionBuy = SkuCore.AuctionBuy or {
+   generation = 0,
+   pending    = nil,
+   timers     = {},
+   failCount  = 0,
+}
+
+-- Mehrfachkauf: nach so vielen AUFEINANDERFOLGENDEN nicht bestätigten Käufen
+-- (No-Op) wird der ganze Lauf abgebrochen. Ein Erfolg setzt den Zähler zurück.
+-- Jeder (Wieder-)Versuch fragt regulär per Tastendruck nach — PlaceAuctionBid
+-- ist geschützt, ein Timer-Gebot ist nicht möglich.
+local AB_BUY_MAX_FAILS = 3
+
+local function _ABLog(action, payload)
+   dprint("auction.buy", action, payload or {})
+end
+
+-- Logging für den Verkaufs-/Einstell-Pfad (PostAuction). Bisher war dieser Pfad
+-- komplett ungeloggt und sagte "Auktion erstellt" auch dann an, wenn nichts
+-- eingestellt wurde — daher gab es keine Spur, warum eine Auktion nicht erschien.
+local function _ASLog(action, payload)
+   dprint("auction.sell", action, payload or {})
+end
+
+-- ===========================================================================
+-- FIX für den jahrealten "Verkaufen geht erst, nachdem ich einen Briefkasten
+-- geöffnet habe"-Bug.
+--
+-- URSACHE (per Log nachgewiesen): Das Einstellen legte das Item über das
+-- OnDragStart-Script des TASCHEN-FRAMES (ContainerFrameXItemY) in den Verkaufs-
+-- slot. Dieses Frame-Script nimmt aber nur etwas auf, wenn die Taschen-UI
+-- gerendert ist. Ein Briefkasten (auch Händler/Bank) öffnet ALLE Taschen und
+-- "heilte" den Zustand deshalb zufällig. War keine Tasche offen, nahm der Drag
+-- still NICHTS auf -> Verkaufsslot blieb leer (im Log: slotStaged=false, kein
+-- ITEM_LOCK_CHANGED) -> PostAuction hatte nichts einzustellen und verpuffte.
+--
+-- LÖSUNG: Das Item über die Container-API aufnehmen — die braucht keine sichtbare
+-- Tasche. Den Platz zur Sicherheit per itemId frisch suchen (immun gegen
+-- Verschieben/veraltete Slot-Angaben), bevorzugt am gemerkten Platz.
+local function _AHPickupContainerItem(bag, slot)
+   if C_Container and C_Container.PickupContainerItem then
+      C_Container.PickupContainerItem(bag, slot)
+   elseif PickupContainerItem then
+      PickupContainerItem(bag, slot)
+   end
+end
+
+local function _AHSlotItemId(bag, slot)
+   if C_Container and C_Container.GetContainerItemInfo then
+      local info = C_Container.GetContainerItemInfo(bag, slot)
+      return info and info.itemID or nil
+   end
+   if GetContainerItemInfo then
+      return select(10, GetContainerItemInfo(bag, slot))
+   end
+   return nil
+end
+
+-- Sucht den aktuellen Taschenplatz der itemId und legt das Item in den Auktions-
+-- Verkaufsslot. Gibt true zurück, wenn ein Platz gefunden und aufgenommen wurde.
+local function _AHStageSellItem(aItemId, aPreferBag, aPreferSlot)
+   if not aItemId then return false end
+   local tBag, tSlot
+   if aPreferBag and aPreferSlot and _AHSlotItemId(aPreferBag, aPreferSlot) == aItemId then
+      tBag, tSlot = aPreferBag, aPreferSlot
+   else
+      for bag = BACKPACK_CONTAINER, NUM_BAG_SLOTS do
+         local n = (GetContainerNumSlots and GetContainerNumSlots(bag)) or 0
+         for slot = 1, n do
+            if _AHSlotItemId(bag, slot) == aItemId then
+               tBag, tSlot = bag, slot
+               break
+            end
+         end
+         if tBag then break end
+      end
+   end
+   if not tBag then return false end
+   ClearCursor()
+   _AHPickupContainerItem(tBag, tSlot)
+   ClickAuctionSellItemButton()
+   ClearCursor()
+   return true
+end
+
+-- Kurzlebiger Mithörer für die Server-Antwort direkt nach PostAuction. Loggt die
+-- echte Blizzard-Meldung (UI_ERROR_MESSAGE bei Fehlschlag bzw. "Auktion erstellt."
+-- bei Erfolg), damit ein stiller Fehlschlag im Debug-Log seinen Grund hat.
+-- Reines Logging — steuert keine Logik.
+local _ASMsgFrame = _G["SkuAuctionSellMsgFrame"]
+if not _ASMsgFrame then
+   _ASMsgFrame = CreateFrame("Frame", "SkuAuctionSellMsgFrame", UIParent)
+end
+local _ASMsgTimer
+local _ASStartedMsg = (type(ERR_AUCTION_STARTED) == "string") and ERR_AUCTION_STARTED or nil
+-- Mehrfach-Post (numStacks > 1) läuft als asynchroner Multisell über mehrere
+-- Sekunden. Diese Events mitschreiben, um zu sehen, wie weit er kommt und ob er
+-- abgebrochen wird (z.B. weil das AH schließt).
+local _ASMultisellEvents = {
+   "AUCTION_MULTISELL_START", "AUCTION_MULTISELL_UPDATE",
+   "AUCTION_MULTISELL_FAILURE", "AUCTION_HOUSE_CLOSED",
+}
+_ASMsgFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
+   if event == "UI_ERROR_MESSAGE" then
+      -- 2.5.5: (errorType, message); ältere Signatur: nur message.
+      local tMsg = (type(arg2) == "string") and arg2 or arg1
+      _ASLog("server UI_ERROR_MESSAGE", { msg = (type(tMsg) == "string") and tMsg or tostring(tMsg) })
+   elseif event == "CHAT_MSG_SYSTEM" then
+      if _ASStartedMsg and arg1 == _ASStartedMsg then
+         _ASLog("server: auction started", { msg = arg1 })
+      end
+   else
+      _ASLog("event "..tostring(event), { arg1 = arg1, arg2 = arg2 })
+   end
+end)
+local function _ASStopResultCapture()
+   _ASMsgFrame:UnregisterEvent("UI_ERROR_MESSAGE")
+   _ASMsgFrame:UnregisterEvent("CHAT_MSG_SYSTEM")
+   for _, e in ipairs(_ASMultisellEvents) do pcall(_ASMsgFrame.UnregisterEvent, _ASMsgFrame, e) end
+   if _ASMsgTimer then _ASMsgTimer:Cancel() _ASMsgTimer = nil end
+end
+local function _ASCaptureResult()
+   _ASStopResultCapture()
+   _ASMsgFrame:RegisterEvent("UI_ERROR_MESSAGE")
+   _ASMsgFrame:RegisterEvent("CHAT_MSG_SYSTEM")
+   for _, e in ipairs(_ASMultisellEvents) do pcall(_ASMsgFrame.RegisterEvent, _ASMsgFrame, e) end
+   -- 8 s deckt auch einen größeren Multisell ab.
+   _ASMsgTimer = C_Timer.NewTimer(8, _ASStopResultCapture)
+end
+
+local function _ABTrack(timer)
+   if timer then
+      table.insert(SkuCore.AuctionBuy.timers, timer)
+   end
+   return timer
+end
+
+function SkuCore:AuctionBuyCancel()
+   local AB = SkuCore.AuctionBuy
+   for i = 1, #AB.timers do
+      local t = AB.timers[i]
+      if t and t.Cancel then pcall(t.Cancel, t) end
+   end
+   AB.timers     = {}
+   AB.pending    = nil
+   AB.generation = AB.generation + 1
+   -- Sichere Kauf-Bindings + Safety-Timer + Meldungs-Capture ebenfalls lösen
+   -- (Taint-Fix-Pfad). Gemeinsame Abräum-Methode statt der früheren, hier per
+   -- _G[...]-Namen duplizierten Schritte (die lokalen _ASB*-Helfer stehen weiter
+   -- unten im File, die Methode wird aber zur Laufzeit aufgelöst).
+   if SkuCore.AuctionSecureBuy then
+      SkuCore:AuctionSecureBuyTeardown()
+   end
+   _ABLog("ABCancel", { newGeneration = AB.generation })
+end
+
+-- Kaufzustand-Daten zurücksetzen (ohne Menü-Navigation).
+local function _ABClearBuyState()
+   SkuCore.QueryBuyData   = nil
+   SkuCore.QueryBuyType   = nil
+   SkuCore.QueryBuyAmount = nil
+   SkuCore.QueryBuyBought = nil
+   SkuCore.AuctionBuy.failCount = 0
+   SkuCore.QueryBuyEmptyWaits = 0
+   SkuCore:AuctionHouseResetQuery()
+end
+
+-- Vier Ebenen im Menü hochnavigieren und nach kurzer Verzögerung den Menünamen
+-- ansagen; aAnnounceText (optional) danach zusätzlich sprechen. Fallback-Pfad,
+-- wenn das gezielte Stehenbleiben auf dem Ergebnis-Eintrag nicht möglich ist.
+local function _ABAscendAndVocalize(aAnnounceText)
+   pcall(function()
+      local n = SkuOptions and SkuOptions.currentMenuPosition
+      for _ = 1, 4 do
+         if not (n and n.parent) then break end
+         n = n.parent
+      end
+      if n and n.OnSelect then n:OnSelect() end
+   end)
+   _ABTrack(C_Timer.NewTimer(0.65, function()
+      if SkuOptions and SkuOptions.VocalizeCurrentMenuName then
+         pcall(SkuOptions.VocalizeCurrentMenuName, SkuOptions)
+      end
+      if aAnnounceText then
+         SkuOptions.Voice:OutputStringBTtts(aAnnounceText, false, true, 0.1, nil, nil, nil, 1)
+      end
+   end))
+end
+
+-- Gemeinsamer Kauf-Abschluss (Daten säubern + hochnavigieren + ansagen).
+local function _ABCleanupAndAscend(aAnnounceText)
+   _ABClearBuyState()
+   _ABAscendAndVocalize(aAnnounceText)
+end
+
+-- ---------------------------------------------------------------------------
+-- Eine gekaufte/vergriffene Auktion "addonseitig" aus der angezeigten
+-- Ergebnisliste entfernen, damit keine veraltete Stückzahl stehen bleibt.
+-- ---------------------------------------------------------------------------
+-- Den Item-Gruppen-Eintrag über den Cursor finden: vom aktuellen Menüpunkt nach
+-- oben laufen.
+-- WICHTIG: NICHT auf QueryResultsParent/QueryResultsByName verlassen — die
+-- Kauf-Query setzt diese (samt QueryResultsDB) beim Start auf nil/leer zurück
+-- (AuctionHouseStartQuery), die Menüknoten selbst leben aber weiter. Den Eintrag
+-- daher per Signatur erkennen: der Gruppen-Eintrag trägt .tIndex UND
+-- .data[19] (die Dubletten-Liste). Die Anzahl-/Kaufen-/Bieten-Knoten darüber
+-- haben zwar teils .data, aber kein .tIndex. nil, wenn nicht ermittelbar →
+-- Aufrufer macht das alte Hochnavigieren.
+function SkuCore:AuctionResultsItemEntryFromCursor()
+   local n = SkuOptions and SkuOptions.currentMenuPosition
+   while n do
+      if n.tIndex and n.data and type(n.data[19]) == "table" then
+         return n
+      end
+      n = n.parent
+   end
+   return nil
+end
+
+-- aRecord aus der Gruppe des Eintrags (dupes) UND aus QueryResultsDB entfernen.
+-- Schrumpft die Gruppe -> "N mal …"-Label in place aktualisieren (wie
+-- AuctionResultsAppend). War es die letzte Auktion -> Eintrag ganz entfernen.
+-- Zielposition für den Cursor in SkuCore.AuctionPrunePos hinterlegen. Bewegt den
+-- Cursor NICHT. true bei Erfolg, false wenn nichts passte (Fallback im Aufrufer).
+function SkuCore:AuctionPruneListAuction(aRecord)
+   SkuCore.AuctionPrunePos = nil
+   if not aRecord then return false end
+   local tEntry = SkuCore:AuctionResultsItemEntryFromCursor()
+   if not (tEntry and tEntry.data and type(tEntry.data[19]) == "table") then
+      dprint("auction.buy", "prune: no entry from cursor", {
+         cursorName = SkuOptions and SkuOptions.currentMenuPosition
+            and SkuOptions.currentMenuPosition.name,
+      })
+      return false
+   end
+   local tDupes = tEntry.data[19]
+   -- Konkrete Auktion finden: erst per Identität, sonst per Feldern (Item-ID +
+   -- Buyout + Stückzahl), falls es ein anderes Tabellenobjekt ist.
+   local tIdx
+   for i = 1, #tDupes do
+      if tDupes[i] == aRecord then tIdx = i; break end
+   end
+   if not tIdx then
+      for i = 1, #tDupes do
+         local d = tDupes[i]
+         if d and d[tAIDIndex.itemId] == aRecord[tAIDIndex.itemId]
+            and d[tAIDIndex.buyoutPrice] == aRecord[tAIDIndex.buyoutPrice]
+            and d[tAIDIndex.count] == aRecord[tAIDIndex.count] then
+            tIdx = i; break
+         end
+      end
+   end
+   if not tIdx then return false end
+   local tRemovedRec = table.remove(tDupes, tIdx)
+   -- Aus der gespeicherten Roh-DB entfernen, damit ein Neuaufbau sie nicht
+   -- wieder zeigt.
+   if type(QueryResultsDB) == "table" then
+      for i = #QueryResultsDB, 1, -1 do
+         if QueryResultsDB[i] == tRemovedRec then table.remove(QueryResultsDB, i); break end
+      end
+   end
+   -- Listenplatz des Eintrags merken (für die Cursor-Nachpositionierung).
+   local tParent = tEntry.parent
+   local tEntryIdx
+   if tParent and tParent.children then
+      for i = 1, #tParent.children do
+         if tParent.children[i] == tEntry then tEntryIdx = i; break end
+      end
+   end
+   if #tDupes == 0 then
+      -- Letzte Auktion der Gruppe -> Eintrag ganz entfernen.
+      -- WICHTIG: Skus Menü-Navigation (OnNext/OnPrev) läuft über die
+      -- .next/.prev-VERKETTUNG der Einträge, NICHT über den children-Array-Index.
+      -- Den Eintrag daher AUCH aus dieser Kette aushängen, sonst läuft Pfeil-
+      -- hoch/runter weiter über den entfernten Geist-Eintrag.
+      local tNeighbor = tEntry.next or tEntry.prev
+      if tEntry.prev then tEntry.prev.next = tEntry.next end
+      if tEntry.next then tEntry.next.prev = tEntry.prev end
+      if tParent and tParent.children and tEntryIdx then
+         table.remove(tParent.children, tEntryIdx)
+      end
+      if SkuCore.QueryResultsByName then
+         for k, v in pairs(SkuCore.QueryResultsByName) do
+            if v == tEntry then SkuCore.QueryResultsByName[k] = nil; break end
+         end
+      end
+      SkuCore.AuctionPrunePos = { neighbor = tNeighbor, parent = tParent, removed = true }
+   else
+      -- Gruppe schrumpft -> Repräsentant + Label aktualisieren (wie AuctionResultsAppend).
+      local tRep = tDupes[1]
+      tRep[19] = tDupes
+      tRep[20] = tEntry.data[20]
+      tEntry.data = tRep
+      local tFilter = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter
+      local tWithLevel = (tFilter.SortBy == 5 or tFilter.SortBy == 6
+         or tFilter.LevelMin or tFilter.LevelMax) and true or nil
+      local tPrefix = (#tDupes > 1) and (#tDupes..L[" mal "]) or ""
+      tEntry.name = tPrefix .. SkuCore:AuctionItemNameFormat(tRep, nil, tWithLevel)
+      SkuCore.AuctionPrunePos = { entry = tEntry, removed = false }
+   end
+   dprint("auction.buy", "prune ok", {
+      result = (#tDupes == 0) and "entry removed" or "label updated",
+      dupesLeft = #tDupes,
+   })
+   return true
+end
+
+-- Cursor nach dem Pruning auf den (geschrumpften) Eintrag bzw. — wenn entfernt —
+-- auf dessen Listen-Nachbarn setzen und ansagen. Nutzt SkuCore.AuctionPrunePos.
+function SkuCore:AuctionStayOnResultsEntry()
+   local p = SkuCore.AuctionPrunePos
+   SkuCore.AuctionPrunePos = nil
+   if not p then return false end
+   local tTarget
+   if p.removed then
+      -- Auf den verketteten Nachbarn (next bzw. prev) gehen; gab es keinen mehr
+      -- (war der einzige Eintrag), auf die Elternliste zurück.
+      tTarget = p.neighbor or p.parent
+   else
+      tTarget = p.entry
+   end
+   if not tTarget then return false end
+   -- BuildChildren-Doppelung vermeiden: VocalizeCurrentMenuName ruft
+   -- BuildChildren ungeprüft auf, und der Bieten/Kaufen-Builder löscht
+   -- self.children nicht — daher vorher leeren, sofern der Knoten Kinder baut.
+   if tTarget.BuildChildren then tTarget.children = {} end
+   SkuOptions.currentMenuPosition = tTarget
+   pcall(function() SkuOptions:VocalizeCurrentMenuName(true) end)
+   return true
+end
+
+-- Alle gewünschten Stücke gekauft: Cursor möglichst auf dem (geschrumpften)
+-- Ergebnis-Eintrag lassen statt vier Ebenen hochzuspringen. Das Pruning lief
+-- bereits pro Erfolg in _ABContinueOrFinish; AuctionPrunePos zeigt auf den
+-- aktuellen Eintrag/Listenplatz. Fallback = altes Hochnavigieren.
+local function _ABFinalizeAllBought()
+   _ABClearBuyState()
+   local tStayed = false
+   pcall(function() tStayed = SkuCore:AuctionStayOnResultsEntry() end)
+   if tStayed then
+      _ABTrack(C_Timer.NewTimer(0.4, function()
+         SkuOptions.Voice:OutputStringBTtts(L["Fertig. Alle gekauft"], false, true, 0.1, nil, nil, nil, 1)
+      end))
+   else
+      _ABAscendAndVocalize(L["Fertig. Alle gekauft"])
+   end
+end
+
+-- Kauf endgültig aufgeben (Retries erschöpft / echter Stellenwechsel):
+-- Zustand säubern und Menü hochnavigieren, OHNE Erfolgsmeldung. Die konkrete
+-- Fehlermeldung wurde vorher bereits gesprochen.
+local function _ABBuyGiveUp()
+   _ABCleanupAndAscend(nil)
+end
+
+-- Denselben Kauf erneut abfragen (Weiterkauf nach Erfolg bzw. Retry nach No-Op).
+-- Setzt QueryBuyData voraus (beide Aufrufer prüfen das). Leer-Event-Zähler je
+-- neuer Query frisch starten; die ersten Events einer Query können leer sein.
+local function _ABReQueryBuy()
+   SkuCore.QueryBuyEmptyWaits = 0
+   -- WICHTIG (Bugfix "zweiter Kauf scheitert immer"): Dieser Weiterkauf-/Retry-
+   -- Requery folgt UNMITTELBAR auf den soeben abgesetzten PlaceAuctionBid (Kauf).
+   -- PlaceAuctionBid teilt den AH-Throttle mit QueryAuctionItems (siehe
+   -- AuctionHouseStartQuery / AuctionSecureBuyExecute), d.h. direkt nach einem
+   -- Buyout ist CanSendAuctionQuery()==false. Ein sofortiges QueryAuctionItems
+   -- wird dann vom Client STILL verworfen — aber AuctionHouseStartQuery setzt den
+   -- Scan-Status trotzdem auf "waiting". Das vom Buyout SELBST ausgelöste
+   -- AUCTION_ITEM_LIST_UPDATE wird daraufhin als (vermeintliche) Query-Antwort
+   -- gegen die VERALTETE Liste ausgewertet → kein Treffer (tMatchSeen=0) →
+   -- "Auktion vergriffen", obwohl der Server (laut prune dupesLeft>0) noch
+   -- gleichwertige Auktionen führt. Deshalb erst abfragen, wenn der Throttle
+   -- WIEDER OFFEN ist; bis dahin pollen (Deckel 6 s wie beim Scharfschalten).
+   -- Während des Pollens steht der Scan auf "idle", sodass das Buyout-Event
+   -- ignoriert wird (AUCTION_ITEM_LIST_UPDATE wertet nur ~= "idle" aus) — erst
+   -- die ECHTE, frische Server-Antwort der hier abgesetzten Query wird gelesen.
+   local function tFire(aWaited)
+      if not SkuCore.QueryBuyData then return end -- AH dazwischen geschlossen
+      local tCanSend = false
+      pcall(function() tCanSend = (CanSendAuctionQuery() == true) end)
+      if not tCanSend and (aWaited or 0) < 6.0 then
+         _ABTrack(C_Timer.NewTimer(0.2, function() tFire((aWaited or 0) + 0.2) end))
+         return
+      end
+      _ABLog("requery fire", { waited = aWaited or 0, canSend = tCanSend })
+      SkuCore:AuctionHouseStartQuery(
+         nil,
+         "AUCTION_ITEM_LIST_UPDATE",
+         SkuCore.QueryBuyData.query[1],
+         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin,
+         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax,
+         0,
+         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable,
+         SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality,
+         false, true,
+         SkuCore.QueryBuyData.query[9],
+         function() end
+      )
+   end
+   tFire(0)
+end
+
+local function _ABContinueOrFinish()
+   if not SkuCore.QueryBuyData then return end -- AH dazwischen geschlossen
+   SkuCore.QueryBuyBought = SkuCore.QueryBuyBought + 1
+   -- Gekaufte Auktion aus der angezeigten Liste entfernen (Stückzahl aktuell
+   -- halten). Fehlertolerant: schlägt es fehl, bleibt nur die Stückzahl alt.
+   pcall(function() SkuCore:AuctionPruneListAuction(SkuCore.QueryBuyData) end)
+   if SkuCore.QueryBuyBought < SkuCore.QueryBuyAmount then
+      _ABReQueryBuy()
+   else
+      _ABFinalizeAllBought()
+   end
+end
+
+-- Nach einem nicht bestätigten Kauf (No-Op): denselben Kauf erneut anstoßen,
+-- OHNE die Gekauft-Zählung zu erhöhen. Die Neu-Query führt wieder zu einem
+-- Bestätigungs-Dialog → das eigentliche Gebot erfolgt dort per Tastendruck.
+-- (Bei mehreren gleichen Auktionen ist "dieselbe" und "die nächste" ohnehin
+-- austauschbar — die Query trifft die erste passende verfügbare Auktion.)
+local function _ABRetrySamePurchase()
+   if not SkuCore.QueryBuyData then
+      _ABLog("retry abort: no QueryBuyData", {})
+      return
+   end
+   _ABLog("retry re-query", {
+      text = SkuCore.QueryBuyData.query and SkuCore.QueryBuyData.query[1],
+      skip = SkuCore.AuctionBuy and SkuCore.AuctionBuy.failCount,
+   })
+   _ABReQueryBuy()
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Auktions-Kauf: ein Tastendruck, direkter PlaceAuctionBid (Auctionator-Weg)
+---------------------------------------------------------------------------------------------------------------------------------------
+-- PlaceAuctionBid ist NICHT taint-/secure-geschützt, sondern HARDWARE-EVENT-
+-- gated: aus gewöhnlichem Addon-Code aufrufbar, SOLANGE der Aufruf während eines
+-- echten Hardware-Inputs läuft (Maus-/Tastendruck über einen Button). Außerhalb
+-- dieses Fensters blockt der Client mit ADDON_ACTION_BLOCKED. Skus alter Kauf rief
+-- es aus dem Editbox-OnEnterPressed (+ Timer/Closures) auf — KEIN gültiges
+-- Hardware-Event → blockiert → stilles No-Op. Auctionator (Source_LegacyAH/Tabs/
+-- Buying/Mixins/BuyDialog.lua) ruft PlaceAuctionBid direkt aus einem Button-
+-- OnClick auf → funktioniert, ohne Popup.
+--
+-- Lösung (Auctionator-Weg, tastaturbedienbar für Screenreader):
+--   Enter wird per SetOverrideBindingClick auf den versteckten Button
+--   SkuAuctionBuyExec gemappt; dessen OnClick ruft PlaceAuctionBid DIREKT im
+--   Hardware-Event auf. EIN Tastendruck pro Kauf, KEIN Blizzard-Popup, Escape
+--   bricht ab. Wichtig: erst scharfschalten, wenn die Server-Liste GESETZT ist
+--   (CanSendAuctionQuery true), und währenddessen keine neuen Queries zulassen —
+--   sonst zeigt der Index auf eine veraltete Auktion und der Server lehnt ab.
+--   Erfolg per Geld-Differenz: weiter/fertig, echtes Race → nächste Auktion.
+
+SkuCore.AuctionSecureBuy = SkuCore.AuctionSecureBuy or {
+   active = false,
+   stage  = nil,   -- "settling" | "trigger" | "verifying"
+   p      = nil,
+   gen    = 0,
+   safety = nil,
+}
+
+-- Owner-Frame für die Override-Bindings.
+local _ASBBinder = _G["SkuAuctionSecureBinder"]
+if not _ASBBinder then
+   _ASBBinder = CreateFrame("Frame", "SkuAuctionSecureBinder", UIParent)
+end
+
+-- Versteckter Button, auf den Escape gemappt wird → bricht den Kauf ab.
+local _ASBCancelBtn = _G["SkuAuctionSecureCancelButton"]
+if not _ASBCancelBtn then
+   _ASBCancelBtn = CreateFrame("Button", "SkuAuctionSecureCancelButton", UIParent)
+   _ASBCancelBtn:RegisterForClicks("AnyDown", "AnyUp")
+   _ASBCancelBtn:SetScript("OnClick", function()
+      SkuCore:AuctionSecureBuyCancel(true)
+   end)
+end
+
+-- Versteckter Ausführungs-Button: Enter wird hierauf gemappt. Sein OnClick ruft
+-- PlaceAuctionBid DIREKT auf — exakt wie Auctionator (Source_LegacyAH/Tabs/
+-- Buying/Mixins/BuyDialog.lua: BuyStackClicked → PlaceAuctionBid("list", idx,
+-- price)). PlaceAuctionBid ist NICHT taint-/secure-geschützt, sondern nur
+-- HARDWARE-EVENT-geschützt: aus einem echten Tasten-/Klick-Event heraus (und der
+-- Enter→Klick via SetOverrideBindingClick IST ein solches) ist der direkte Aufruf
+-- erlaubt — OHNE Blizzards Bestätigungs-Popup. Damit: EIN Tastendruck pro Kauf,
+-- kein zweites Popup. (Skus alter Editbox-/Timer-Pfad lieferte KEIN gültiges
+-- Hardware-Event → ADDON_ACTION_BLOCKED, daher schien es "geschützt".)
+local _ASBExecBtn = _G["SkuAuctionBuyExec"]
+if not _ASBExecBtn then
+   _ASBExecBtn = CreateFrame("Button", "SkuAuctionBuyExec", UIParent)
+   _ASBExecBtn:RegisterForClicks("AnyDown", "AnyUp")
+   _ASBExecBtn:SetScript("OnClick", function()
+      SkuCore:AuctionSecureBuyExecute()
+   end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Kauf-Ergebnis aus den ECHTEN Server-Meldungen lesen (WowVision-Weg).
+-- WowVision (tbc/auction/ScanSession.lua) entscheidet Erfolg/Fehlschlag nicht
+-- über eine Geld-Differenz, sondern über die Spielmeldungen selbst:
+--   * CHAT_MSG_SYSTEM  == ERR_AUCTION_BID_PLACED  → Gebot/Kauf angenommen
+--   * UI_ERROR_MESSAGE (Auktions-/Geld-Fehler)    → abgelehnt
+-- Das ist die zuverlässige Quelle. Die Geld-Differenz bleibt NUR als Log-Wert
+-- erhalten und entscheidet einzig im seltenen Timeout-Fall (kein Server-Signal).
+-- Die Server-Strings sind global und bereits in Client-Sprache lokalisiert.
+local _ASBMsgFrame = _G["SkuAuctionSecureMsgFrame"]
+if not _ASBMsgFrame then
+   _ASBMsgFrame = CreateFrame("Frame", "SkuAuctionSecureMsgFrame", UIParent)
+end
+
+-- Erfolgsmeldung (Gebot/Buyout angenommen).
+local _ASBSuccessMsg = (type(ERR_AUCTION_BID_PLACED) == "string") and ERR_AUCTION_BID_PLACED or nil
+
+-- NUR Fehler, die EINDEUTIG ein abgelehntes Gebot bedeuten, als Fehlschlag
+-- werten. Unbekannte/andere UI_ERROR_MESSAGE ignorieren wir (dann greift der
+-- Geld-Diff-Timeout-Fallback), damit fremde Fehler keinen Fehlschlag vortäuschen.
+-- WICHTIG: ERR_AUCTION_DATABASE_ERROR ("Interner Auktionsfehler") gehört NICHT
+-- hierher — der Server wirft ihn in TBC laufend SPONTAN beim Scannen/Abfragen,
+-- auch wenn der Kauf klappt. Würde er als Fehlschlag zählen, meldeten wir einen
+-- gelungenen Kauf fälschlich als Fehler und lösten einen (Doppelkauf-)Retry aus.
+-- Auktions-Addons ignorieren diese Meldung bewusst.
+local _ASBFailMsgs = {}
+for _, tKey in ipairs({
+   "ERR_ITEM_NOT_FOUND",        -- Auktion ist weg (WowVision-Signal)
+   "ERR_NOT_ENOUGH_MONEY",
+   "ERR_AUCTION_HIGHER_BID",
+   "ERR_AUCTION_BID_OWN",
+   "ERR_AUCTION_BID_INCREMENT",
+}) do
+   local tVal = _G[tKey]
+   if type(tVal) == "string" then _ASBFailMsgs[tVal] = tKey end
+end
+
+local function _ASBStopMsgCapture()
+   _ASBMsgFrame:UnregisterEvent("CHAT_MSG_SYSTEM")
+   _ASBMsgFrame:UnregisterEvent("UI_ERROR_MESSAGE")
+   local SB = SkuCore.AuctionSecureBuy
+   if SB and SB.verifyTimer then
+      pcall(function() SB.verifyTimer:Cancel() end)
+      SB.verifyTimer = nil
+   end
+end
+
+local function _ASBStartMsgCapture()
+   _ASBMsgFrame:RegisterEvent("CHAT_MSG_SYSTEM")
+   _ASBMsgFrame:RegisterEvent("UI_ERROR_MESSAGE")
+end
+
+_ASBMsgFrame:SetScript("OnEvent", function(self, event, arg1, arg2)
+   local SB = SkuCore.AuctionSecureBuy
+   -- Nur im Verifizierungsfenster eines laufenden Kaufs reagieren.
+   if not SB or not SB.active or SB.stage ~= "verifying" then return end
+   if event == "CHAT_MSG_SYSTEM" then
+      if _ASBSuccessMsg and arg1 == _ASBSuccessMsg then
+         SkuCore:AuctionSecureBuyResolve("success", "server-message", arg1)
+      end
+   elseif event == "UI_ERROR_MESSAGE" then
+      -- 2.5.5: (errorType, message); ältere Signatur: nur message.
+      local tMsg = (type(arg2) == "string") and arg2 or arg1
+      if type(tMsg) == "string" and _ASBFailMsgs[tMsg] then
+         SkuCore:AuctionSecureBuyResolve("failure", "server-message", tMsg)
+      end
+   end
+end)
+
+local function _ASBClearBindings()
+   pcall(ClearOverrideBindings, _ASBBinder)
+end
+
+-- Sku steuert seine Menü-Tasten selbst über Override-Bindings: Enter →
+-- SecureOnSkuOptionsMainOption1, Escape → OnSkuOptionsMainOption1 (siehe
+-- SkuZOptions/Core.lua, OnShow der jeweiligen Secure-Buttons). Wir ÜBERSCHREIBEN
+-- diese globalen Enter/Escape-Bindings während des Kaufs. Beim Aufräumen müssen
+-- wir Skus Bindings exakt so wiederherstellen, sonst sind Enter/Escape im Menü
+-- danach tot. Nur wiederherstellen, wenn das Menü noch sichtbar ist (sonst hat
+-- Skus eigenes OnHide sie bereits absichtlich gelöscht).
+local function _ASBRestoreSkuBindings()
+   pcall(function()
+      local tMain = _G["OnSkuOptionsMainOption1"]
+      if not (tMain and tMain.IsShown and tMain:IsShown()) then return end
+      if _G["SecureOnSkuOptionsMainOption1"] then
+         SetOverrideBindingClick(_G["SecureOnSkuOptionsMainOption1"], true, "ENTER", "SecureOnSkuOptionsMainOption1", "ENTER")
+      end
+      SetOverrideBindingClick(tMain, true, "ESCAPE", "OnSkuOptionsMainOption1", "ESCAPE")
+   end)
+end
+
+-- Bindings vollständig freigeben (unsere lösen + Skus wiederherstellen).
+local function _ASBRelease()
+   _ASBClearBindings()
+   _ASBRestoreSkuBindings()
+end
+
+local function _ASBClearSafety()
+   local SB = SkuCore.AuctionSecureBuy
+   if SB.safety and SB.safety.Cancel then pcall(SB.safety.Cancel, SB.safety) end
+   SB.safety = nil
+end
+
+-- Sicherheitsnetz: falls der Nutzer weder bestätigt noch abbricht, die globalen
+-- Enter/Escape-Override-Bindings nicht ewig hängen lassen.
+local function _ASBArmSafety()
+   _ASBClearSafety()
+   SkuCore.AuctionSecureBuy.safety = C_Timer.NewTimer(30, function()
+      if SkuCore.AuctionSecureBuy.active then
+         _ABLog("secure buy safety timeout", {})
+         SkuCore:AuctionSecureBuyCancel(false)
+      end
+   end)
+end
+
+-- Sicheren Kauf vollständig abräumen: aktiv/stage zurücksetzen, Override-Bindings
+-- lösen + Skus Menü-Tasten wiederherstellen, Safety-Timer und Server-Meldungs-
+-- Capture stoppen. Als SkuCore-Methode definiert, damit auch das weiter oben im
+-- File stehende AuctionBuyCancel sie aufrufen kann (Methoden-Lookup zur Laufzeit)
+-- — früher hatte AuctionBuyCancel diese Schritte per _G[...]-Namen dupliziert.
+function SkuCore:AuctionSecureBuyTeardown()
+   local SB = SkuCore.AuctionSecureBuy
+   if not SB then return end
+   SB.active = false
+   SB.stage  = nil
+   _ASBRelease()
+   _ASBClearSafety()
+   _ASBStopMsgCapture()
+end
+
+-- Kauf abbrechen: Bindings + Safety lösen, Zähler zurücksetzen, Skus Menü-Tasten
+-- wiederherstellen. announce=true spricht die Abbruch-Meldung.
+function SkuCore:AuctionSecureBuyCancel(announce)
+   local SB = SkuCore.AuctionSecureBuy
+   local p = SB.p
+   local wasActive = SB.active
+   SkuCore:AuctionSecureBuyTeardown()
+   SkuCore.AuctionBuy.failCount = 0
+   SkuCore.QueryBuyEmptyWaits = 0
+   SkuCore:AuctionBuyCancel()
+   -- Abbruch-Handler aus dem Spec (Strategiekauf sagt eigene Meldung an und
+   -- beendet seine Schleife); sonst der Standard-Kaufpfad.
+   if p and p.onCancel then
+      if wasActive then _ABLog("secure buy cancel", {}) end
+      p.onCancel(wasActive)
+   elseif announce and wasActive then
+      _ABLog("secure buy cancel", {})
+      SkuOptions.Voice:OutputStringBTtts(L["abgebrochen Nicht geboten"], true, true, 0.1, nil, nil, nil, 1)
+   end
+end
+
+-- Gebot ist raus (direkter PlaceAuctionBid lief im Hardware-Event). Erfolg per
+-- Geld-Differenz prüfen → weiter/fertig oder (echtes Race) erneut.
+function SkuCore:AuctionSecureBuyOnCommitted()
+   local SB = SkuCore.AuctionSecureBuy
+   if not SB.active then return end
+   local p = SB.p
+   SB.stage = "verifying"
+   _ASBRelease()
+   _ASBClearSafety()
+   local gen = SB.gen
+   _ABLog("secure buy committed", { gen = gen, itemId = p.expItemId, buyout = p.expBuyout })
+   -- Auf die echten Server-Meldungen horchen (WowVision-Weg). Im Normalfall löst
+   -- "Gebot akzeptiert." in <1 s auf. Backstop: kommt KEIN erkanntes Signal, erst
+   -- nach 5 s über Resolve("timeout") auflösen — dann entscheidet die Geld-Differenz.
+   -- Bewusst 5 s (nicht 2 s): das Geld-Paket hinkt dem Server-OK nach (im Log zeigte
+   -- selbst ein erfolgreicher Kauf nach 2 s noch diff=0). Erst nach dem Settle ist
+   -- die Geld-Differenz verlässlich → kein falsches "nicht bestätigt" bei verlorener
+   -- Erfolgsmeldung, aber echte stille Fehlschläge werden weiter erkannt.
+   _ASBStartMsgCapture()
+   SB.verifyTimer = C_Timer.NewTimer(5, function()
+      SkuCore:AuctionSecureBuyResolve("timeout", "money-diff", nil)
+   end)
+   _ABTrack(SB.verifyTimer)
+end
+
+-- Einmalige Auflösung eines Kaufs.
+--   outcome "success" → Server meldete ERR_AUCTION_BID_PLACED
+--   outcome "failure" → Server meldete einen Auktions-/Geld-Fehler (serverMsg)
+--   outcome "timeout" → kein Server-Signal; die Geld-Differenz entscheidet
+-- Die Geld-Differenz wird IMMER geloggt, entscheidet aber NUR beim Timeout.
+function SkuCore:AuctionSecureBuyResolve(outcome, source, serverMsg)
+   local SB = SkuCore.AuctionSecureBuy
+   if not SB or not SB.active then return end
+   local p = SB.p
+   if not p then return end
+   local gen = SB.gen
+   -- Veraltet (neuer Kauf übernahm) → still aussteigen, Capture NICHT stoppen
+   -- (der neue Kauf hat es bereits neu registriert).
+   if SkuCore.AuctionBuy.generation ~= gen then return end
+   -- QueryBuyData gibt es nur im normalen Kaufpfad; der Strategiekauf bringt
+   -- eigene Handler (p.onSuccess) mit. Nur diese beiden Pfade auflösen.
+   if not p.onSuccess and not SkuCore.QueryBuyData then
+      -- Kaufzustand schon weg (z.B. AH dazwischen geschlossen): Zustandsmaschine
+      -- sofort beruhigen statt erst per 30-s-Safety. Bindings wurden bereits beim
+      -- Commit gelöst, hier nur Flag + Safety + Capture aufräumen.
+      SB.active = false
+      _ASBClearSafety()
+      _ASBStopMsgCapture()
+      return
+   end
+   SB.active = false
+   _ASBStopMsgCapture()
+
+   -- Geld-Differenz NUR fürs Log (und als alleiniger Entscheider beim Timeout).
+   local mAfter  = (type(GetMoney) == "function") and GetMoney() or 0
+   local mDiff   = (p.moneyBefore or 0) - mAfter
+   local moneyOk = mDiff >= p.bidAmount
+   local ok
+   if outcome == "success" then
+      ok = true
+   elseif outcome == "failure" then
+      ok = false
+   else
+      ok = moneyOk    -- "timeout": kein Server-Signal → Geld-Diff entscheidet
+   end
+   _ABLog("secure buy resolve", {
+      gen = gen, outcome = outcome, source = source, serverMsg = serverMsg,
+      moneyBefore = p.moneyBefore, moneyAfter = mAfter, diff = mDiff,
+      expectedDiff = p.bidAmount, moneyDiffSays = moneyOk,
+   })
+
+   if ok then
+      -- Kauf bestätigt. Erfolgs-Handler aus dem Spec (Strategiekauf bringt
+      -- eigene Logik mit); sonst der Standard-Kaufpfad (weiter/fertig).
+      if p.onSuccess then
+         p.onSuccess(mDiff)
+      else
+         SkuCore.AuctionBuy.failCount = 0
+         _ABContinueOrFinish()
+      end
+   else
+      -- Abgelehnt (echtes Race / Server-Fehler). Wie WowVision: nächste
+      -- gleichwertige nehmen bzw. die echte Servermeldung vorlesen.
+      if p.onRace then
+         _ABLog("secure buy race", { source = source, serverMsg = serverMsg, strategy = true })
+         p.onRace()
+      else
+         SkuCore.AuctionBuy.failCount = (SkuCore.AuctionBuy.failCount or 0) + 1
+         _ABLog("secure buy race", {
+            failCount = SkuCore.AuctionBuy.failCount, max = AB_BUY_MAX_FAILS,
+            source = source, serverMsg = serverMsg,
+         })
+         -- WowVision-Weg: die echte Servermeldung ansagen (sonst Standardtext).
+         local tSay = serverMsg or L["Server hat den Kauf nicht bestätigt, bitte erneut versuchen"]
+         SkuOptions.Voice:OutputStringBTtts(tSay, true, true, 0.1, nil, nil, nil, 1)
+         if SkuCore.AuctionBuy.failCount >= AB_BUY_MAX_FAILS then
+            _ABBuyGiveUp()
+         else
+            _ABRetrySamePurchase()
+         end
+      end
+   end
+end
+
+-- Schritt 2 (jetzt der EINZIGE Kauf-Tastendruck): läuft im Hardware-Event des
+-- Enter→Klicks auf SkuAuctionBuyExec. Findet den aktuellen Listen-Index der
+-- exakten Auktion (wie Auctionator: FindAuctionOnCurrentPage kurz vor dem Kauf),
+-- ruft PlaceAuctionBid DIREKT auf (kein Blizzard-Popup) und verifiziert dann.
+function SkuCore:AuctionSecureBuyExecute()
+   local SB = SkuCore.AuctionSecureBuy
+   if not SB.active or SB.stage ~= "trigger" then return end
+   local p = SB.p
+   if not p then return end
+
+   -- Aktuellen Index der exakten Auktion bestimmen (Item-ID + Buyout + Stückzahl,
+   -- und nicht bereits eigenes Höchstgebot). Erst p.x prüfen, sonst Liste scannen.
+   local n = GetNumAuctionItems("list") or 0
+   local function matchAt(i)
+      local r = {GetAuctionItemInfo("list", i)}
+      return r[17] == p.expItemId and r[10] == p.expBuyout
+         and r[3] == p.expCount and r[12] ~= true
+   end
+   local idx
+   if p.x and p.x >= 1 and p.x <= n and matchAt(p.x) then
+      idx = p.x
+   else
+      for i = 1, n do
+         if matchAt(i) then idx = i; break end
+      end
+   end
+
+   if not idx then
+      -- Auktion vor dem Klick verschwunden (echtes Race) → wie WowVision: nächste
+      -- gleichwertige nehmen, sonst nach zu vielen Fehlschlägen aufgeben.
+      _ABLog("direct bid: gone before click", { x = p.x, listSize = n })
+      _ASBRelease()
+      _ASBClearSafety()
+      SB.active = false
+      if p.onGone then
+         p.onGone()
+      else
+         SkuCore.AuctionBuy.failCount = (SkuCore.AuctionBuy.failCount or 0) + 1
+         if SkuCore.AuctionBuy.failCount >= AB_BUY_MAX_FAILS then
+            _ABBuyGiveUp()
+         else
+            _ABRetrySamePurchase()
+         end
+      end
+      return
+   end
+
+   -- Fire-Time-Gate: PlaceAuctionBid teilt den AH-Throttle mit QueryAuctionItems.
+   -- Ist CanSendAuctionQuery()==false, verwirft der Client das Gebot STILL (kein
+   -- Geldabzug, KEINE Servermeldung) — das im Log belegte Totalversagen. Dann NICHT
+   -- bieten: scharf bleiben, einmal ansagen, der Nutzer drückt gleich erneut, sobald
+   -- die Liste offen ist. Kein Fehlschlag/kein Skip — es wurde ja gar nicht geboten.
+   local tCanSend = false
+   pcall(function() tCanSend = (CanSendAuctionQuery() == true) end)
+   if not tCanSend then
+      _ABLog("direct bid deferred: throttle closed", {
+         gen = SB.gen, x = idx, scanState = SkuCore.AuctionScan.state,
+      })
+      SkuOptions.Voice:OutputStringBTtts(
+         L["Liste lädt noch, bitte gleich erneut Eingabe zum Kaufen"],
+         true, true, 0.1, nil, nil, nil, 1)
+      return
+   end
+
+   local tArmedIdx = p.x          -- beim Scharfschalten gemerkter Index
+   p.x = idx                      -- jetzt aktueller (neu gefundener) Index
+   p.moneyBefore = (type(GetMoney) == "function") and GetMoney() or 0
+   PlaySound(89)
+   -- DIREKTER, ungeschützter Aufruf — erlaubt, weil wir im Hardware-Event sind.
+   PlaceAuctionBid("list", p.x, p.bidAmount)
+   _ABLog("direct bid", {
+      gen = SB.gen, x = p.x, armedIdx = tArmedIdx, reFound = (idx ~= tArmedIdx),
+      type = p.type, bidAmount = p.bidAmount,
+      listSize = n, moneyBefore = p.moneyBefore,
+      canSend = tCanSend,
+      scanState = SkuCore.AuctionScan.state,
+   })
+   -- Erfolg/Race per Geld-Differenz auswerten und ggf. weiter/fertig.
+   SkuCore:AuctionSecureBuyOnCommitted()
+end
+
+-- Geteilter Tastendruck-Kauf (Auctionator-Weg). Wird vom normalen Kauf
+-- (AuctionBuyConfirm) UND vom Strategiekauf benutzt, damit beide das gleiche,
+-- nachweislich funktionierende Hardware-Event-Verfahren teilen: Enter wird per
+-- SetOverrideBindingClick auf den versteckten Button SkuAuctionBuyExec gemappt,
+-- dessen OnClick PlaceAuctionBid DIREKT im Hardware-Event aufruft — kein
+-- Blizzard-Popup, ein Tastendruck pro Kauf. Erst scharfschalten, wenn die
+-- Server-Liste gesetzt ist (CanSendAuctionQuery==true, nichts mehr unterwegs);
+-- bis dahin unterdrückt AuctionHouseStartQuery neue Queries, damit der Index
+-- nicht unter dem Gebot wegzieht.
+--
+-- aSpec-Felder:
+--   x          = bevorzugter Listen-Index (wird vor dem Gebot frisch gesucht)
+--   type       = 1 Gebot, 2 Kauf (nur für Logs)
+--   expItemId, expBuyout, expCount = Identität für die Index-Neusuche
+--   bidAmount  = Betrag für PlaceAuctionBid
+--   prompt     = Ansage beim Scharfschalten
+--   onSuccess(diff), onRace(), onGone(), onCancel(wasActive)
+--     = optionale Ergebnis-Handler. Fehlen sie, greift der Standard-Kaufpfad
+--       (weiter/fertig bzw. failCount-Retry) — so bleibt der normale Kauf
+--       verhaltensgleich, der Strategiekauf bringt eigene Handler mit.
+function SkuCore:AuctionArmKeypressBid(aSpec)
+   local AB = SkuCore.AuctionBuy
+   -- Neue Match → alte Bestätigung/Bindings verwerfen, Generation hochziehen.
+   SkuCore:AuctionBuyCancel()
+   AB.generation = AB.generation + 1
+   local thisGen = AB.generation
+
+   local SB = SkuCore.AuctionSecureBuy
+   SB.active = true
+   -- "settling": Liste erst stabilisieren lassen, BEVOR Enter scharfgeschaltet
+   -- wird. In diesem Zustand (und in "trigger") unterdrückt AuctionHouseStartQuery
+   -- jede neue Query, damit sich die Server-Liste — und damit der Kauf-Index —
+   -- bis zum Tastendruck NICHT mehr verschiebt.
+   SB.stage  = "settling"
+   SB.gen    = thisGen
+   aSpec.moneyBefore = (type(GetMoney) == "function") and GetMoney() or 0
+   SB.p = aSpec
+   _ABLog("ABStart (secure)", {
+      gen = thisGen, x = aSpec.x, type = aSpec.type, itemId = aSpec.expItemId,
+      buyout = aSpec.expBuyout, count = aSpec.expCount, bidAmount = aSpec.bidAmount,
+   })
+
+   -- Enter wird direkt auf unseren Ausführungs-Button (SkuAuctionBuyExec)
+   -- gemappt, dessen OnClick PlaceAuctionBid direkt im Hardware-Event aufruft.
+   local tNativeButton = "SkuAuctionBuyExec"
+
+   -- WICHTIG (Auctionator-Lektion gegen das beobachtete No-Op): NICHT in eine
+   -- noch nicht fertige/instabile Liste bieten. Wir scharfschalten daher erst,
+   -- wenn die Server-Liste GESETZT ist: CanSendAuctionQuery() == true und keine
+   -- Seite mehr unterwegs. Bis dahin pollen (mit Deckel), damit ein gerade noch
+   -- streamender Query-Response den Index nicht unter dem Gebot wegzieht.
+   local tArm
+   tArm = function(aWaited)
+      if not SB.active or SB.gen ~= thisGen then
+         _ABLog("secure buy arm aborted", {
+            gen = thisGen, curGen = SkuCore.AuctionBuy.generation, active = SB.active,
+         })
+         return
+      end
+      local tSettled = false
+      pcall(function() tSettled = (CanSendAuctionQuery() == true) end)
+      local tStreaming = (SkuCore.AuctionScan.state ~= "idle")
+      -- Erst scharfschalten, wenn (a) keine Sku-Seiten-Query mehr streamt UND
+      -- (b) der AH-Throttle OFFEN ist: CanSendAuctionQuery()==true.
+      -- (b) ist ENTSCHEIDEND: das Debug-Log zeigt, dass bei canSend==false jeder
+      -- PlaceAuctionBid STILL verworfen wird (moneyAfter==moneyBefore, diff=0, KEINE
+      -- Servermeldung) → 100 % Totalausfall. PlaceAuctionBid teilt den Throttle mit
+      -- QueryAuctionItems; die frühere Annahme "Gebot ist keine Query, Throttle egal"
+      -- war nachweislich falsch. Da Prompt UND Bindung erst NACH dieser Schleife
+      -- kommen, entsteht kein verpuffender Vor-Enter. Deckel 6 s, falls der Throttle
+      -- ausnahmsweise lange zu bleibt — dann fängt die Fire-Time-Prüfung in
+      -- AuctionSecureBuyExecute ab (sie bietet nicht ins Leere).
+      if (tStreaming or not tSettled) and (aWaited or 0) < 6.0 then
+         _ABTrack(C_Timer.NewTimer(0.2, function() tArm((aWaited or 0) + 0.2) end))
+         return
+      end
+
+      -- Liste gesetzt → jetzt erst scharfschalten (Enter → Kauf-Ausführung).
+      SB.stage = "trigger"
+      _ASBClearBindings()
+      local okBound = pcall(SetOverrideBindingClick, _ASBBinder, true, "ENTER", tNativeButton)
+      pcall(SetOverrideBindingClick, _ASBBinder, true, "NUMPADENTER", tNativeButton)
+      pcall(SetOverrideBindingClick, _ASBBinder, true, "ESCAPE", "SkuAuctionSecureCancelButton")
+      _ASBArmSafety()
+      _ABLog("secure buy arm trigger", {
+         gen = thisGen, button = tNativeButton, bound = okBound,
+         waited = aWaited or 0, settled = tSettled,
+      })
+
+      -- Auslöse-Prompt: WAS wird gekauft + "Eingabe zum Kaufen". Enter kauft dann
+      -- direkt (ein Tastendruck, kein Popup).
+      PlaySound(88)
+      SkuOptions.Voice:OutputStringBTtts(aSpec.prompt, true, true, 0.1, nil, nil, nil, 1)
+   end
+   _ABTrack(C_Timer.NewTimer(0.3, function() tArm(0) end))
+end
+
+-- Match gefunden → Details ansagen und den geteilten Tastendruck-Kauf
+-- scharfschalten. Dünner Wrapper: baut nur den Spec aus dem normalen Kaufpfad
+-- (QueryBuyType/-Bought/-Amount) und delegiert an AuctionArmKeypressBid. Ohne
+-- eigene Ergebnis-Handler → Standardverhalten (weiter/fertig, failCount-Retry).
+function SkuCore:AuctionBuyConfirm(x, tCurrentResult)
+   local tType      = SkuCore.QueryBuyType
+   local tItemName  = tCurrentResult[1]
+   local tItemCount = tCurrentResult[3]
+   local tExpItemId = tCurrentResult[17]
+   local tExpBuyout = tCurrentResult[10]
+   local tExpCount  = tCurrentResult[3]
+   local tBidAmount = (tType == 1)
+      and (tCurrentResult[8] + tCurrentResult[9])
+      or  (tCurrentResult[10])
+
+   local tPrompt
+   if tType == 1 then
+      tPrompt = L["Gebot "]..(SkuCore.QueryBuyBought + 1)..L[" von "]..SkuCore.QueryBuyAmount..": "..tItemName.." "..tItemCount..L[" stück"]..L[" für "]..SkuGetCoinText(tBidAmount, false, true)..". "..L["Eingabe zum Bieten, Escape zum Abbrechen"]
+   else
+      tPrompt = L["Kauf "]..(SkuCore.QueryBuyBought + 1)..L[" von "]..SkuCore.QueryBuyAmount..": "..tItemName.." "..tItemCount..L[" stück"]..L[" für "]..SkuGetCoinText(tBidAmount, false, true)..". "..L["Eingabe zum Kaufen, Escape zum Abbrechen"]
+   end
+
+   SkuCore:AuctionArmKeypressBid({
+      x = x, type = tType, itemName = tItemName, itemCount = tItemCount,
+      expItemId = tExpItemId, expBuyout = tExpBuyout, expCount = tExpCount,
+      bidAmount = tBidAmount, prompt = tPrompt,
+   })
+end
+
+-- ===========================================================================
+-- SECTION 4 — VOICE, FORMATTING & DIALOG HELPERS
+-- Median, coin/price text, item-name formatting, tooltip building, and the
+-- legacy confirm dialog (ConfirmButtonShow). Median is a file-local consumed
+-- by the price-history code in SECTION 9, so this section must precede it.
+-- ===========================================================================
 ---------------------------------------------------------------------------------------------------------------------------------------
 local function SkuAuctionConfirmOkScript(...) end
 local function SkuAuctionConfirmEscScript(...) end
@@ -676,11 +1535,9 @@ function SkuGetCoinText(aCopper, aShort, aVeryShort)
       end
    end
 
-   if aShort == true then
-      --tResultString = string.gsub(tResultString, L["Gold"], L["G"])
-      --tResultString = string.gsub(tResultString, L["Silver"], L["S"])
-      --tResultString = string.gsub(tResultString, L["Copper"], L["C"])
-   end
+   -- aShort: war als Kurzform (G/S/C statt Gold/Silber/Kupfer) gedacht, wurde
+   -- aber nie umgesetzt (die gsub-Zeilen waren auskommentiert). Parameter bleibt
+   -- aus Signaturgründen erhalten, hat aber keine Wirkung.
 
    return tResultString
 end
@@ -748,10 +1605,25 @@ end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AuctionGetPricePerItem(aData)
-   local tPPIBid, tPPIBuy = aData[8] / aData[3], aData[10] / aData[3]
+   -- Schutz gegen Division durch 0 (defekte/leere Auktion mit count 0 oder nil):
+   -- sonst entstünden inf/NaN-Preise, die Sortierung und Median vergiften.
+   local tCount = aData[3] or 0
+   if tCount <= 0 then tCount = 1 end
+   local tPPIBid, tPPIBuy = (aData[8] or 0) / tCount, (aData[10] or 0) / tCount
    return {bid = tPPIBid, buy = tPPIBuy,}
 end
 
+-- ===========================================================================
+-- SECTION 5 — STRATEGY BUY (automated repeated buy up to a price limit)
+-- Runs entirely on the COMMON scan/buy infrastructure now: the search goes
+-- through AuctionHouseStartQuery (single page-0, unit-price sorted) and the hit
+-- is delivered by the main AUCTION_ITEM_LIST_UPDATE handler's completion
+-- callback; the buy reuses the shared keypress buy (AuctionArmKeypressBid) via
+-- its own result handlers. No private event frame any more (the former
+-- SkuStratBuyFrame with its second AUCTION_ITEM_LIST_UPDATE registration and the
+-- in-frame QueryAuctionItems call are gone — that was duplicate scan
+-- infrastructure). AH-close cleanup moved into SkuCore:AUCTION_HOUSE_CLOSED.
+-- ===========================================================================
 ---------------------------------------------------------------------------------------------------------------------------------------
 -- STRATEGIEKAUF (41.02.06e) — Automatischer AH-Kauf mit Preislimit und Retry
 -- Entfernbar: Diesen Block + Menü-Eintrag unten + STRAT_* Locales löschen
@@ -759,26 +1631,22 @@ end
 SkuCore.StratBuy = nil
 SkuCore.StratBuyConfig = SkuCore.StratBuyConfig or {}
 
-local tStratBuyFrame = CreateFrame("Frame", "SkuStratBuyFrame", UIParent)
-tStratBuyFrame:SetSize(1, 1)
-tStratBuyFrame:SetPoint("TOPLEFT")
-tStratBuyFrame:RegisterEvent("AUCTION_ITEM_LIST_UPDATE")
-tStratBuyFrame:RegisterEvent("AUCTION_HOUSE_CLOSED")
-tStratBuyFrame:SetScript("OnEvent", function(self, event)
-	if not SkuCore.StratBuy or not SkuCore.StratBuy.active then return end
-	if event == "AUCTION_HOUSE_CLOSED" then
-		SkuCore.StratBuy.active = false
-		SkuCore.StratBuy = nil
-		return
-	end
-	if event == "AUCTION_ITEM_LIST_UPDATE" and SkuCore.StratBuy.searching then
-		SkuCore.StratBuy.searching = false
-		SkuCore:StrategyBuyProcessResults()
-	end
-end)
-
 local function tStratSay(text)
 	pcall(function() SkuOptions.Voice:OutputStringBTtts(text, true, true, 0.2, nil, nil, nil, 2) end)
+end
+
+-- Laufende Strategiekauf-Timer/Frames stoppen (Warte-Ticker + Such-Poll-Frame).
+-- Wird beim AH-Schließen und beim Abbruch gerufen, damit nach dem Ende kein
+-- Ticker mehr feuert und der Poll-Frame keine Query mehr ins geschlossene AH
+-- absetzt. Methode auf SkuCore, damit sie auch aus AUCTION_HOUSE_CLOSED (steht
+-- im File VOR diesem Block) erreichbar ist.
+function SkuCore:StrategyBuyStopTimers(sb)
+	if not sb then return end
+	if sb.waitTimer then pcall(function() sb.waitTimer:Cancel() end); sb.waitTimer = nil end
+	if sb.searchFrame then
+		pcall(function() sb.searchFrame:SetScript("OnUpdate", nil); sb.searchFrame:Hide() end)
+		sb.searchFrame = nil
+	end
 end
 
 function SkuCore:StrategyBuyStart(itemName, maxPricePerUnit, totalAmount)
@@ -800,7 +1668,7 @@ function SkuCore:StrategyBuySearch()
 		sb.active = false
 		return
 	end
-	if SkuCore.QueryRunning then
+	if SkuCore.AuctionScan.state ~= "idle" then
 		C_Timer.After(3, function() SkuCore:StrategyBuySearch() end)
 		return
 	end
@@ -811,9 +1679,30 @@ function SkuCore:StrategyBuySearch()
 			tStratSay(L["STRAT_PleaseWait"])
 		end
 	end)
+	-- Treffer kommen jetzt über den GEMEINSAMEN Scanner: AuctionHouseStartQuery
+	-- setzt die Seite-0-Query ab (server-seitig nach Stückpreis sortiert, genau
+	-- EINE Seite via singlePage), der reguläre AUCTION_ITEM_LIST_UPDATE-Handler
+	-- liest sie ein und ruft am Scan-Ende dieses Callback — KEIN eigener
+	-- Event-Frame und KEIN eigener QueryAuctionItems-Aufruf mehr. Wir warten nur
+	-- noch wie bisher auf den Throttle (CanSendAuctionQuery), damit die erste
+	-- Query nicht ins geschlossene Fenster fällt; das Seiten-Nachladen würde der
+	-- gemeinsame OnUpdate-Watchdog übernehmen, ist hier aber durch singlePage
+	-- abgeschaltet (der Kauf re-findet den Live-Index ohnehin am Tastendruck).
+	local tDone = function()
+		if not SkuCore.StratBuy then return end
+		SkuCore.StratBuy.searching = false
+		SkuCore:StrategyBuyProcessResults()
+	end
 	local tWait = 0
 	local f = CreateFrame("Frame")
+	sb.searchFrame = f
 	f:SetScript("OnUpdate", function(self, elapsed)
+		-- Lauf zwischendurch beendet (AH geschlossen / abgebrochen)? Poll stoppen,
+		-- damit keine Query mehr ins geschlossene AH fällt.
+		if not SkuCore.StratBuy or not SkuCore.StratBuy.active then
+			self:SetScript("OnUpdate", nil); self:Hide()
+			return
+		end
 		tWait = tWait + elapsed
 		if tWait > 30 then
 			self:SetScript("OnUpdate", nil); self:Hide()
@@ -824,7 +1713,8 @@ function SkuCore:StrategyBuySearch()
 		if CanSendAuctionQuery() then
 			self:SetScript("OnUpdate", nil); self:Hide()
 			sb.searching = true
-			local ok = pcall(QueryAuctionItems, sb.itemName, nil, nil, 0, nil, nil, false, true, nil)
+			local ok = SkuCore:AuctionHouseStartQuery(nil, "AUCTION_ITEM_LIST_UPDATE",
+				sb.itemName, nil, nil, 0, nil, nil, false, true, nil, tDone, true)
 			if not ok then
 				sb.searching = false
 				tStratSay(L["STRAT_SearchError"])
@@ -843,10 +1733,11 @@ function SkuCore:StrategyBuyProcessResults()
 	-- Alle passenden Einzelstück-Auktionen sammeln, bereits versuchte Preise meiden
 	local tCandidates = {}
 	for i = 1, numResults do
-		local name, _, count, _, _, _, _, _, _, buyout = GetAuctionItemInfo("list", i)
+		local tInfo = {GetAuctionItemInfo("list", i)}
+		local name, count, buyout, itemId = tInfo[1], tInfo[3], tInfo[10], tInfo[17]
 		if buyout and buyout > 0 and count and count == 1 then
 			if buyout <= sb.maxPrice and not sb.triedPrices[buyout.."-"..i] then
-				tCandidates[#tCandidates + 1] = {idx = i, buyout = buyout, name = name}
+				tCandidates[#tCandidates + 1] = {idx = i, buyout = buyout, name = name, itemId = itemId}
 			end
 		end
 	end
@@ -854,81 +1745,8 @@ function SkuCore:StrategyBuyProcessResults()
 
 	-- Günstigstes noch nicht versuchtes Angebot wählen
 	local tPick = tCandidates[1]
-	local bestIdx = tPick and tPick.idx
-	local bestBuyout = tPick and tPick.buyout
-	local bestCount = tPick and 1
-	local bestName = tPick and tPick.name
-	if bestIdx then
-		-- Warte-Sound stoppen, direkt Enter-Aufforderung mit Details
-		if sb.waitTimer then sb.waitTimer:Cancel(); sb.waitTimer = nil end
-		local tPrompt = L["STRAT_PressEnter"]..", 1 "..bestName..", "..SkuGetCoinText(bestBuyout, false, true)..". "..L["Kauf "]..(sb.bought + 1)..L[" von "]..sb.totalWanted..". "..L["STRAT_EnterBuy"]
-		C_Timer.After(0.3, function() tStratSay(tPrompt) end)
-		-- Bling-Sound + ConfirmButton gleichzeitig nach Delay (Enter sofort moeglich)
-		C_Timer.After(1.0, function()
-		if not sb or not sb.active then return end
-		pcall(function() SkuOptions.Voice:OutputStringBTtts("sound-error_dang", false, true) end)
-		if not sb or not sb.active then return end
-		SkuCore:ConfirmButtonShow(tPrompt,
-			function()
-				if not sb or not sb.active then return end
-				local moneyBefore = GetMoney()
-				if moneyBefore < bestBuyout then
-					tStratSay(L["STRAT_NoMoney"]); sb.active = false; return
-				end
-				local rN, _, rC, _, _, _, _, _, _, rB = GetAuctionItemInfo("list", bestIdx)
-				if rB == bestBuyout and rC == bestCount then
-					PlaySound(89)
-					PlaceAuctionBid("list", bestIdx, bestBuyout)
-					C_Timer.After(2.5, function()
-						if not sb or not sb.active then return end
-						local diff = moneyBefore - GetMoney()
-						if diff >= bestBuyout then
-							sb.bought = sb.bought + 1
-							sb.totalSpent = sb.totalSpent + bestBuyout
-							sb.fails = 0
-							sb.skipCount = 0
-							sb.triedPrices = {}
-							sb.purchaseLog[#sb.purchaseLog + 1] = {name = bestName, price = bestBuyout}
-							tStratSay(L["STRAT_BuyOK"].." "..(sb.bought)..L[" von "]..sb.totalWanted)
-							if sb.bought >= sb.totalWanted then
-								-- Zusammenfassung mit Aufzählung
-								local tSummary = L["STRAT_Done"]..". "
-								for k, v in ipairs(sb.purchaseLog) do
-									tSummary = tSummary..L["Kauf "]..k..", 1 "..v.name.." "..L["STRAT_For"].." "..SkuGetCoinText(v.price, false, true)..". "
-								end
-								tSummary = tSummary..L["STRAT_Total"]..": "..SkuGetCoinText(sb.totalSpent, false, true)
-								C_Timer.After(1, function() tStratSay(tSummary) end)
-								sb.active = false
-							else
-								C_Timer.After(1.5, function() SkuCore:StrategyBuySearch() end)
-							end
-						else
-							sb.fails = sb.fails + 1
-							sb.skipCount = sb.skipCount + 1
-							sb.triedPrices[bestBuyout.."-"..bestIdx] = true
-							if sb.fails >= sb.maxFails then
-								tStratSay(L["STRAT_MaxFails"]); sb.active = false
-							else
-								tStratSay(L["STRAT_BuyFail"].." "..sb.fails..L[" von "]..sb.maxFails..". "..L["STRAT_TryNext"])
-								C_Timer.After(2, function() SkuCore:StrategyBuySearch() end)
-							end
-						end
-					end)
-				else
-					sb.fails = sb.fails + 1
-					sb.skipCount = sb.skipCount + 1
-					sb.triedPrices[bestBuyout.."-"..bestIdx] = true
-					tStratSay(L["STRAT_AuctionGone"])
-					C_Timer.After(1, function() SkuCore:StrategyBuySearch() end)
-				end
-			end,
-			function()
-				if sb then sb.active = false end
-				tStratSay(L["STRAT_Cancelled"])
-			end
-		)
-		end) -- Ende C_Timer.After fuer ConfirmButtonShow Delay
-	else
+	if not tPick then
+		-- Nichts (mehr) gefunden → wie bisher: ein paar Mal neu suchen, dann Schluss.
 		if sb.waitTimer then sb.waitTimer:Cancel(); sb.waitTimer = nil end
 		sb.fails = sb.fails + 1
 		if sb.fails >= sb.maxFails then
@@ -937,11 +1755,96 @@ function SkuCore:StrategyBuyProcessResults()
 			tStratSay(L["STRAT_NoneFound"].." "..L["STRAT_Retrying"].." "..sb.fails..L[" von "]..sb.maxFails)
 			C_Timer.After(3, function() SkuCore:StrategyBuySearch() end)
 		end
+		return
 	end
+
+	local bestIdx    = tPick.idx
+	local bestBuyout = tPick.buyout
+	local bestName   = tPick.name
+	local bestItemId = tPick.itemId
+	if sb.waitTimer then sb.waitTimer:Cancel(); sb.waitTimer = nil end
+
+	-- Gemeinsame "Kauf nicht zustande gekommen"-Logik (No-Op / Auktion weg):
+	-- diesen Preis/Index meiden, hochzählen und neu suchen oder aufgeben.
+	local function stratFail(reason)
+		sb.fails = sb.fails + 1
+		sb.skipCount = sb.skipCount + 1
+		sb.triedPrices[bestBuyout.."-"..bestIdx] = true
+		if sb.fails >= sb.maxFails then
+			tStratSay(L["STRAT_MaxFails"]); sb.active = false
+		else
+			tStratSay((reason or L["STRAT_BuyFail"]).." "..sb.fails..L[" von "]..sb.maxFails..". "..L["STRAT_TryNext"])
+			C_Timer.After(2, function() SkuCore:StrategyBuySearch() end)
+		end
+	end
+
+	-- Geld-Vorabprüfung (der geteilte Kaufpfad prüft das nicht).
+	if GetMoney() < bestBuyout then
+		tStratSay(L["STRAT_NoMoney"]); sb.active = false; return
+	end
+
+	local tPrompt = L["STRAT_PressEnter"]..", 1 "..bestName..", "..SkuGetCoinText(bestBuyout, false, true)..". "..L["Kauf "]..(sb.bought + 1)..L[" von "]..sb.totalWanted..". "..L["STRAT_EnterBuy"]
+
+	-- Strategiekauf benutzt jetzt EXAKT denselben internen Kaufweg wie der normale
+	-- Kauf: Enter → Hardware-Event → direkter PlaceAuctionBid (über
+	-- AuctionArmKeypressBid). Der frühere ConfirmButtonShow-/Editbox-Pfad rief
+	-- PlaceAuctionBid AUSSERHALB eines Hardware-Events auf → ADDON_ACTION_BLOCKED,
+	-- der Kauf passierte nie. Die Strategie-spezifische Schleife (weiter suchen,
+	-- Preislimit, Zusammenfassung) lebt in den Ergebnis-Handlern.
+	SkuCore:AuctionArmKeypressBid({
+		x = bestIdx, type = 2,
+		itemName = bestName, itemCount = 1,
+		expItemId = bestItemId, expBuyout = bestBuyout, expCount = 1,
+		bidAmount = bestBuyout, prompt = tPrompt,
+		onSuccess = function(diff)
+			if not sb or not sb.active then return end
+			sb.bought = sb.bought + 1
+			sb.totalSpent = sb.totalSpent + bestBuyout
+			sb.fails = 0
+			sb.skipCount = 0
+			sb.triedPrices = {}
+			sb.purchaseLog[#sb.purchaseLog + 1] = {name = bestName, price = bestBuyout}
+			tStratSay(L["STRAT_BuyOK"].." "..(sb.bought)..L[" von "]..sb.totalWanted)
+			if sb.bought >= sb.totalWanted then
+				-- Zusammenfassung mit Aufzählung
+				local tSummary = L["STRAT_Done"]..". "
+				for k, v in ipairs(sb.purchaseLog) do
+					tSummary = tSummary..L["Kauf "]..k..", 1 "..v.name.." "..L["STRAT_For"].." "..SkuGetCoinText(v.price, false, true)..". "
+				end
+				tSummary = tSummary..L["STRAT_Total"]..": "..SkuGetCoinText(sb.totalSpent, false, true)
+				C_Timer.After(1, function() tStratSay(tSummary) end)
+				sb.active = false
+			else
+				C_Timer.After(1.5, function() SkuCore:StrategyBuySearch() end)
+			end
+		end,
+		onRace = function()
+			if not sb or not sb.active then return end
+			stratFail()
+		end,
+		onGone = function()
+			if not sb or not sb.active then return end
+			sb.fails = sb.fails + 1
+			sb.skipCount = sb.skipCount + 1
+			sb.triedPrices[bestBuyout.."-"..bestIdx] = true
+			tStratSay(L["STRAT_AuctionGone"])
+			C_Timer.After(1, function() SkuCore:StrategyBuySearch() end)
+		end,
+		onCancel = function(wasActive)
+			if sb then sb.active = false end
+			SkuCore:StrategyBuyStopTimers(sb)
+			tStratSay(L["STRAT_Cancelled"])
+		end,
+	})
 end
 -- Ende STRATEGIEKAUF Funktionen
 ---------------------------------------------------------------------------------------------------------------------------------------
 
+-- ===========================================================================
+-- SECTION 6 — MENU BUILDERS
+-- The voice-menu tree: the top-level AH menu, the sell ("Neue Auktion") sub
+-- menu, the full-scan browse menu, and the per-item category browse menu.
+-- ===========================================================================
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AuctionHouseMenuBuilder()
    --auctions
@@ -1154,6 +2057,11 @@ function SkuCore:AuctionHouseMenuBuilder()
       -- am Listenanfang — die laufende Suche und der "Warten"-Eintrag
       -- sind dann unsichtbar.
       tNewMenuEntrysearch.noStepUpAfterSelect = true
+      -- Buchstaben-Filter (erste-Buchstaben-Suche) auch in der Suchergebnis-
+      -- Liste erlauben — wie bei den Kategorie-Listen ("Alle"/Einzel-Item),
+      -- die .filterable bereits setzen. Ohne das tat ApplyFilter hier nichts
+      -- (Core.lua prüft currentMenuPosition.parent.filterable == true).
+      tNewMenuEntrysearch.filterable = true
       tNewMenuEntrysearch.OnAction = function(self, aValue, aName)
          -- Menü-Eintrag in lokaler Closure für die EditBox-Callback
          -- festhalten — sonst zeigt 'self' im Callback auf die EditBox.
@@ -1187,6 +2095,7 @@ function SkuCore:AuctionHouseMenuBuilder()
                      end)
                   end
                )
+               SkuCore.QueryResultsHost = lSearchEntry
                -- Sofort-Rebuild der Such-Entry-Children: QueryRunning
                -- ist nun true → "Warten" wird gezeigt; der Lade-Sound
                -- im OnUpdate-Ticker greift dann (er prüft auf "Warten"
@@ -1213,7 +2122,7 @@ function SkuCore:AuctionHouseMenuBuilder()
          end)
       end
       tNewMenuEntrysearch.BuildChildren = function(self)
-         if SkuCore.QueryRunning == true then
+         if SkuCore.AuctionScan.state ~= "idle" then
             local tNewMenuEntry1 = SkuOptions:InjectMenuItems(tNewMenuEntrysearch, {L["Warten"]}, SkuGenericMenuItem)
             tNewMenuEntry1.dynamic = false
          else
@@ -1308,13 +2217,13 @@ function SkuCore:AuctionHouseMenuBuilder()
             pcall(function() SkuOptions.Voice:OutputStringBTtts(cfg.amount.." "..L["STRAT_Pieces"], true, true, 0.2, nil, nil, nil, 2) end)
          end
          tAmountEntry.BuildChildren = function(self)
-            local tMaxCopper = (cfg.maxGold or 0) * 10000 + (cfg.maxSilver or 0) * 100 + (cfg.maxCopper or 0)
+            local tMaxCopper = CombineCoin(cfg.maxGold, cfg.maxSilver, cfg.maxCopper)
             for x = 1, 20 do
                local tLabel = tostring(x).." "..L["STRAT_Times"].." "..(cfg.itemName or "?").." "..L["STRAT_For"].." "..SkuGetCoinText(tMaxCopper, false, true).." "..L["STRAT_PerPiece"]
                SkuOptions:InjectMenuItems(self, {tLabel}, SkuGenericMenuItem)
             end
          end
-         local tMaxCopper = (cfg.maxGold or 0) * 10000 + (cfg.maxSilver or 0) * 100 + (cfg.maxCopper or 0)
+         local tMaxCopper = CombineCoin(cfg.maxGold, cfg.maxSilver, cfg.maxCopper)
          local tStartLabel = L["STRAT_Start"]..": "..(cfg.amount or 1).." "..(cfg.itemName or "?").." "..L["STRAT_For"].." "..SkuGetCoinText(tMaxCopper, false, true).." "..L["STRAT_PerPiece"]
          local tStartEntry = SkuOptions:InjectMenuItems(self, {tStartLabel}, SkuGenericMenuItem)
          tStartEntry.OnAction = function(self, aValue, aName)
@@ -1322,7 +2231,7 @@ function SkuCore:AuctionHouseMenuBuilder()
                pcall(function() SkuOptions.Voice:OutputStringBTtts(L["STRAT_NoItem"], true, true, 0.2, nil, nil, nil, 2) end)
                return
             end
-            local tMaxPrice = (cfg.maxGold or 0) * 10000 + (cfg.maxSilver or 0) * 100 + (cfg.maxCopper or 0)
+            local tMaxPrice = CombineCoin(cfg.maxGold, cfg.maxSilver, cfg.maxCopper)
             if tMaxPrice <= 0 then
                pcall(function() SkuOptions.Voice:OutputStringBTtts(L["STRAT_NoPrice"], true, true, 0.2, nil, nil, nil, 2) end)
                return
@@ -1397,45 +2306,45 @@ OnEnterAllFlag = nil
       tNewMenuEntry1 = SkuOptions:InjectMenuItems(self, {L["start full scan"]}, SkuGenericMenuItem)
       tNewMenuEntry1.dynamic = false
       tNewMenuEntry1.isSelect = true
+      -- Referenz merken, damit der Komplettscan den angezeigten Namen nach dem
+      -- Abschluss aktualisieren kann (Cooldown statt "start full scan").
+      SkuCore.AuctionFullScanMenuItem = tNewMenuEntry1
+      -- Cooldown jetzt aus SkuS EIGENEM 16-Minuten-Timer (AuctionLastFullScanTime),
+      -- NICHT mehr aus CanSendAuctionQuery: dessen getAll-Flag steht direkt nach
+      -- einem Scan auf diesem Server nicht zuverlässig auf "gesperrt", wodurch der
+      -- Eintrag fälschlich "start full scan" zeigte. Der Timer ist deterministisch
+      -- und genau das, was der Nutzer als "noch N Minuten" hören will.
       tNewMenuEntry1.OnEnter = function(self, aValue, aName, aEnterFlag)
-         local _, t = CanSendAuctionQuery()
-         if t == false then
-            local tRemainingTimeString = (16 - mfloor((GetServerTime() - SkuOptions.db.char[MODULE_NAME].AuctionLastFullScanTime) / 60))..L[" Minuten"]
-            SkuOptions.currentMenuPosition.name = L["full scan"].." "..L["Ready in"].." "..tRemainingTimeString
+         local tRemain = SkuCore:AuctionFullScanCooldownRemaining()
+         if tRemain > 0 then
+            SkuOptions.currentMenuPosition.name = L["full scan"].." "..L["Ready in"].." "..tRemain..L[" Minuten"]
          else
             SkuOptions.currentMenuPosition.name = L["start full scan"]
          end
       end
       tNewMenuEntry1.noStepUpAfterSelect = true
       tNewMenuEntry1.OnAction = function(self, aValue, aName)
+         -- Cooldown zuerst über den eigenen Timer prüfen (konsistent mit der
+         -- Anzeige), damit Anzeige und Aktion nicht auseinanderlaufen.
+         if SkuCore:AuctionFullScanCooldownRemaining() > 0 then
+            pcall(function() SkuOptions.Voice:OutputStringBTtts(L["Scan noch nicht möglich, bitte kurz warten"], true, true, 0.1, nil, nil, nil, 1) end)
+            return
+         end
          local canQuery, canQueryAll = CanSendAuctionQuery()
          local tStarted = false
          if canQueryAll == true then
             -- Rückgabe true NUR wenn QueryAuctionItems wirklich rausging.
             tStarted = SkuCore:AuctionHouseStartQuery(
-               nil,
-               "AUCTION_ITEM_LIST_UPDATE",
-               "",
-               nil,
-               nil,
-               nil,
-               nil,
-               nil,
-               true,
-               false,
-               nil,
-               function()
-                  --[[
-                  C_Timer.After(0.01, function()
-
-                  end)
-                  ]]
-               end
+               nil, "AUCTION_ITEM_LIST_UPDATE", "", nil, nil, nil, nil, nil,
+               true, false, nil, function() end
             )
          end
          if tStarted == true then
-            -- 16-Minuten-Sperre NUR setzen, wenn der Scan tatsächlich lief.
+            -- 16-Minuten-Sperre setzen + SOFORTIGE Start-Ansage (vor der ersten
+            -- 10-Sekunden-Fortschrittsansage), damit der Nutzer gleich hört, dass
+            -- der Scan losgelaufen ist.
             SkuOptions.db.char[MODULE_NAME].AuctionLastFullScanTime = GetServerTime()
+            pcall(function() SkuOptions.Voice:OutputStringBTtts(L["Full scan started"], true, true, 0.1, nil, nil, nil, 1) end)
          else
             -- Kein Scan ausgelöst: hörbare, lokalisierte Meldung, KEINE Sperre.
             pcall(function() SkuOptions.Voice:OutputStringBTtts(L["Scan noch nicht möglich, bitte kurz warten"], true, true, 0.1, nil, nil, nil, 1) end)
@@ -1470,7 +2379,7 @@ OnEnterAllFlag = nil
    tNewMenuEntry.dynamic = true
 	tNewMenuEntry.filterable = true
    tNewMenuEntry.BuildChildren = function(self)
-      if SkuCore.QueryRunning == true then
+      if SkuCore.AuctionScan.state ~= "idle" then
          local tNewMenuEntry = SkuOptions:InjectMenuItems(self, {L["not possible, scan in progess"]}, SkuGenericMenuItem)
          return
       end
@@ -1517,16 +2426,26 @@ OnEnterAllFlag = nil
                         local aGossipItemTable = {
                            textFull = select(2, SkuCore:AuctionBuildItemTooltip({[17] = itemID}, nil, true, true)),
                            itemId = itemID,
+                           bag = bag, slot = slot,   -- für frame-unabhängiges Staging (Briefkasten-Bug-Fix)
                            containerFrameName = "ContainerFrame"..(bag + 1).."Item"..(GetContainerNumSlots(bag) - slot + 1),
                         }
                         
                         tNewMenuSubSubEntry.textFull = aGossipItemTable.textFull
                      
+                        -- Post-Pfad (Original v41.06): die Dauer-Auswahl im
+                        -- Anzahl-Schritt setzt selectTarget zurück auf diesen
+                        -- Item-Eintrag und feuert daher GENAU diese OnAction. Über
+                        -- den tiefen isSelect-Anzahl-Knoten zu posten brach den
+                        -- Multisell ab — deshalb wieder hierüber.
                         tNewMenuSubSubEntry.OnAction = function(self, aValue, aName)
                            local tAmount = tonumber(self.selectTarget.amount)
                            local tNumAuctions = tonumber(self.selectTarget.numAuctions)
                            local tCopperBuyout = tonumber(self.selectTarget.price)
-                           local tCopperStartBid = mfloor(tCopperBuyout * 0.9)
+                           local tCopperStartBid = tCopperBuyout and mfloor(tCopperBuyout * 0.9) or nil
+                           -- Startgebot nie auf 0 abrunden (bei 1-Kupfer-Buyout): der
+                           -- Server lehnt PostAuction mit Mindestgebot 0 ab — genau der
+                           -- stille "nicht eingestellt"-Fall. Auf >= 1 anheben.
+                           if tCopperStartBid and tCopperStartBid < 1 then tCopperStartBid = 1 end
                            local tDuration
                            if aName == L["Erstellen: 12 Stunden"] then
                               tDuration = 1
@@ -1535,26 +2454,129 @@ OnEnterAllFlag = nil
                            elseif aName == L["Erstellen: 48 Stunden"] then
                               tDuration = 3
                            end
-                     
+
+                           _ASLog("post requested", {
+                              itemId = aGossipItemTable.itemId,
+                              containerFrame = aGossipItemTable.containerFrameName,
+                              amount = tAmount, numAuctions = tNumAuctions,
+                              buyout = tCopperBuyout, startBid = tCopperStartBid,
+                              durationLabel = aName, duration = tDuration,
+                           })
+
+                           -- DIAGNOSE (Mailbox-Bug): welche Taste/welcher Button hat dieses
+                           -- Enter ausgelöst (sicher vs. unsicher), ist der Secure-Menü-Button
+                           -- sichtbar/gebunden, und wie ist der AH-/Auktionator-Zustand? Beim
+                           -- "geht erst nach Briefkasten"-Bug vergleichen wir Fehlschlag vs.
+                           -- Erfolg an genau diesen Feldern. Reines Lesen, in pcall gekapselt.
+                           do
+                              local tCursor, tIxAuct, tIxMail, tIxAny, tAHFrameShown
+                              pcall(function()
+                                 tCursor = GetCursorInfo and (GetCursorInfo() or "empty") or nil
+                                 -- Interaktions-Manager (moderner Client): glaubt der Client,
+                                 -- wir reden gerade mit einem Auktionator? Das ist die heißeste
+                                 -- Spur für den "geht erst nach Briefkasten"-Bug.
+                                 local PIM = C_PlayerInteractionManager
+                                 local PT  = Enum and Enum.PlayerInteractionType
+                                 if PIM and PIM.IsInteractingWithNpcOfType and PT then
+                                    if PT.Auctioneer ~= nil then
+                                       tIxAuct = PIM.IsInteractingWithNpcOfType(PT.Auctioneer) and true or false
+                                    end
+                                    if PT.MailInfo ~= nil then
+                                       tIxMail = PIM.IsInteractingWithNpcOfType(PT.MailInfo) and true or false
+                                    end
+                                 end
+                                 tAHFrameShown = _G["AuctionFrame"] and _G["AuctionFrame"]:IsShown() or false
+                              end)
+                              _ASLog("post context", {
+                                 cursor = (tCursor ~= nil) and tostring(tCursor) or "nil",
+                                 interactAuctioneer = tIxAuct, interactMail = tIxMail,
+                                 auctionFrameShown = tAHFrameShown,
+                                 canSendQuery = (CanSendAuctionQuery and CanSendAuctionQuery()) and true or false,
+                                 numOwnedAuctions = GetNumAuctionItems and select(2, GetNumAuctionItems("owner")) or nil,
+                                 ahOpen = SkuCore.AuctionHouseOpen,
+                              })
+                           end
+
                            if not tDuration or not tCopperBuyout or not tAmount or not tNumAuctions then
+                              -- Stiller Abbruch: ein Parameter fehlt. Bisher kam hier
+                              -- gar keine Ansage/kein Log — jetzt protokollieren und ansagen.
+                              _ASLog("post aborted: missing param", {
+                                 hasDuration = tDuration ~= nil, hasBuyout = tCopperBuyout ~= nil,
+                                 hasAmount = tAmount ~= nil, hasNumAuctions = tNumAuctions ~= nil,
+                              })
+                              pcall(function() SkuOptions.Voice:OutputStringBTtts(L["Nicht verkaufbar"], false, true, 0.1, nil, nil, nil, 1) end)
                               return
                            end
-                     
+
+                           -- Taschenbestand VOR dem Einstellen merken, um nach dem
+                           -- (asynchronen) Multisell am echten Bestand zu prüfen, ob
+                           -- wirklich etwas eingestellt wurde. PostAuction liefert auch
+                           -- dann "ok", wenn der Multisell verpufft (kein Server-Event,
+                           -- nichts eingestellt) — Symptom: AUCTION_HOUSE_DEPRECATED-Popup.
+                           local tBagCountBefore = GetItemCount and GetItemCount(aGossipItemTable.itemId) or nil
+
+                           -- WICHTIG (Regression-Fix): Sequenz EXAKT wie das nachweislich
+                           -- funktionierende v41.06 — DIREKTER PostAuction-Aufruf UNMITTELBAR
+                           -- nach ClickAuctionSellItemButton, OHNE pcall und OHNE Zwischen-
+                           -- aufrufe. Die frühere Dev-Variante rief pcall(PostAuction, ...) und
+                           -- schob Lese-/Diagnoseaufrufe (GetAuctionSellItemInfo,
+                           -- CalculateAuctionDeposit, _ASCaptureResult) dazwischen. Das kostete
+                           -- die HARDWARE-EVENT-Freigabe, die PostAuction braucht (genau wie
+                           -- PlaceAuctionBid beim Kauf, der DESHALB ebenfalls DIREKT und ohne
+                           -- pcall aufgerufen wird): PostAuction verpuffte still und Blizzard
+                           -- zeigte das AUCTION_HOUSE_DEPRECATED-Popup. Diagnose/Ergebnis daher
+                           -- AUSSCHLIESSLICH NACH dem Post.
                            --post it
                            ClearCursor()
-                           _G["AuctionFrameTab3"]:GetScript("OnClick")(_G["AuctionFrameTab3"], "LeftButton") 
-                           _G["AuctionsItemButton"]:GetScript("OnDragStart")(_G["AuctionsItemButton"], "LeftButton") 
+                           -- auf den Erstellen-Tab wechseln (AH ist offen -> Frame gerendert)
+                           _G["AuctionFrameTab3"]:GetScript("OnClick")(_G["AuctionFrameTab3"], "LeftButton")
+                           -- evtl. vorhandenes Item aus dem Verkaufsslot räumen
+                           ClickAuctionSellItemButton()
                            ClearCursor()
-                           _G[aGossipItemTable.containerFrameName]:GetScript("OnDragStart")(_G[aGossipItemTable.containerFrameName], "LeftButton") 
-                           ClickAuctionSellItemButton() 
-                     
+                           -- Item FRAME-UNABHÄNGIG über die Container-API in den Slot legen.
+                           -- Behebt den "geht erst nach Briefkasten"-Bug (siehe _AHStageSellItem).
+                           _AHStageSellItem(aGossipItemTable.itemId, aGossipItemTable.bag, aGossipItemTable.slot)
+
+                           -- Kontrolle: liegt das Item jetzt wirklich im Verkaufsslot? TEXTUR
+                           -- prüfen (zuverlässig, anders als der Name bei GetItemInfo-Cache-Miss).
+                           -- Erst merken, NACH dem Post loggen.
+                           local _, tSlotTex = GetAuctionSellItemInfo()
+
                            PostAuction(tCopperStartBid, tCopperBuyout, tDuration, tAmount, tNumAuctions, true)
-                     
-                           if tNumAuctions == 1 then
-                              SkuOptions.Voice:OutputStringBTtts(L["Auktion erstellt"], false, true, 0.1, nil, nil, nil, 1)
-                           else
-                              SkuOptions.Voice:OutputStringBTtts(tNumAuctions..L[" Auktionen erstellt"], false, true, 0.1, nil, nil, nil, 1)
-                           end
+
+                           -- ab hier NUR noch Ergebnis-/Diagnose-Code (berührt das soeben
+                           -- genutzte Hardware-Event nicht mehr).
+                           _ASCaptureResult()
+                           _ASLog("post sent", {
+                              itemId = aGossipItemTable.itemId, amount = tAmount,
+                              numAuctions = tNumAuctions, money = GetMoney and GetMoney() or nil,
+                              slotStaged = tSlotTex ~= nil,
+                           })
+
+                           -- Erfolg NICHT blind ansagen: Kurz später am tatsächlichen
+                           -- Taschenbestand prüfen, ob etwas verbraucht (= eingestellt)
+                           -- wurde, und wahrheitsgemäß ansagen. Verhindert das frühere
+                           -- falsche "59 Auktionen erstellt", obwohl nichts gepostet wurde.
+                           C_Timer.After(2, function()
+                              local tBagCountAfter = GetItemCount and GetItemCount(aGossipItemTable.itemId) or nil
+                              local tConsumed = (tBagCountBefore and tBagCountAfter)
+                                 and (tBagCountBefore - tBagCountAfter) or nil
+                              _ASLog("post verify", {
+                                 itemId = aGossipItemTable.itemId,
+                                 before = tBagCountBefore, after = tBagCountAfter,
+                                 consumed = tConsumed, expected = (tAmount or 1) * (tNumAuctions or 1),
+                                 money = GetMoney and GetMoney() or nil,
+                              })
+                              if tConsumed and tConsumed > 0 then
+                                 if tNumAuctions == 1 then
+                                    SkuOptions.Voice:OutputStringBTtts(L["Auktion erstellt"], false, true, 0.1, nil, nil, nil, 1)
+                                 else
+                                    SkuOptions.Voice:OutputStringBTtts(tNumAuctions..L[" Auktionen erstellt"], false, true, 0.1, nil, nil, nil, 1)
+                                 end
+                              else
+                                 SkuOptions.Voice:OutputStringBTtts(L["Einstellen fehlgeschlagen"], false, true, 0.1, nil, nil, nil, 1)
+                              end
+                           end)
 
                            GetOwnerAuctionItems()
                      
@@ -1629,98 +2651,218 @@ end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AuctionHouseBuildItemSellMenuSub(aSelf, aGossipItemTable)
-   aSelf.GetCurrentValue = function(self, aValue, aName)
-      local tItemId
-      if _G[aGossipItemTable.containerFrameName] then
-         if _G[aGossipItemTable.containerFrameName].info then
-            tItemId = _G[aGossipItemTable.containerFrameName].info.id
-         end
-      end
-      if not tItemId then
-         tItemId = aGossipItemTable.itemId
-      end
+   -- Preis-Eingabe: EIN Menü mit Gold/Silber/Kupfer (Geschwister). In eine Münze
+   -- gehen ändert ihren Wert (vorbelegt aus dem besten Kaufpreis, startet auf dem
+   -- aktuellen Wert). ENTER bestätigt die Wertänderung und führt zurück ins
+   -- Gold/Silber/Kupfer-Menü; Pfeil-RECHTS bestätigt die GESAMTE Preis-Eingabe und
+   -- geht zum nächsten Verkaufs-Schritt (Anzahl Auktionen). Kein Extra-Knopf.
+   -- Der Item-Eintrag (aSelf.parent, isSelect) hält amount/amountMax/priceCfg.
+   local tItemEntry = aSelf.parent
 
-      if not tItemId then
-         return
-      end
-
-      local tBestBuyoutCopper = select(2, SkuCore:AuctionHouseGetAuctionPriceHistoryData(tItemId))
-
-      if not tBestBuyoutCopper then
-         return L["Sofortkauf Preis pro Stack"]
-      end
-
-      if tBestBuyoutCopper < 100 then
-         return "1#"..L["Silber"]
-      end
-
-      if tBestBuyoutCopper < 10000 then
-         return mfloor(tBestBuyoutCopper).."#"..L["Silber"]
-      end
-
-      if tBestBuyoutCopper < 10000000 then
-         return mfloor(tBestBuyoutCopper / 10000).."#"..L["Gold"]
-      end
-
-      return L["Sofortkauf Preis pro Stack"]
-   end   
-
-   aSelf.BuildChildren = function(self)
-      local tNewMenuEntry = SkuOptions:InjectMenuItems(self, {L["Sofortkauf Preis pro Stack"]}, SkuGenericMenuItem)
-
-      local x = 100
-      while x <= 100000000 do
-         if x < 10000 then
-            tNewMenuEntry = SkuOptions:InjectMenuItems(self, {(x / 100).."#"..L["Silber"]}, SkuGenericMenuItem)
-            tNewMenuEntry.copperValue = x
-            x = x + 100
-         elseif x < 10000000 then
-            tNewMenuEntry = SkuOptions:InjectMenuItems(self, {(x / 10000).."#"..L["Gold"]}, SkuGenericMenuItem)
-            tNewMenuEntry.copperValue = x
-            x = x + 10000
-         else
-            tNewMenuEntry = SkuOptions:InjectMenuItems(self, {(x / 10000).."#"..L["Gold"]}, SkuGenericMenuItem)
-            tNewMenuEntry.copperValue = x
-            x = x + 1000000
-         end
-         tNewMenuEntry.filterable = true
-         tNewMenuEntry.dynamic = true
-         tNewMenuEntry.OnEnter = function(self, aValue, aName)
-            self.selectTarget.price = self.copperValue
-         end
-         tNewMenuEntry.BuildChildren = function(self)
-            local tNewMenuEntryAuctions = SkuOptions:InjectMenuItems(self, {L["Anzahl Auktionen"]}, SkuGenericMenuItem)
-            self.selectTarget.amount = self.selectTarget.amount or 1
-            local tNumActionsMax = mfloor(self.selectTarget.amountMax / self.selectTarget.amount)
-            local tNewMenuEntryAuctions = SkuOptions:InjectMenuItems(self, {L["Alle ("]..tNumActionsMax..L[" mal "]..self.selectTarget.amount..L[")"]}, SkuGenericMenuItem)
-            tNewMenuEntryAuctions.dynamic = true
-            tNewMenuEntryAuctions.numAuctions = tNumActionsMax
-            tNewMenuEntryAuctions.OnEnter = function(self, aValue, aName)
-               self.selectTarget.numAuctions = self.numAuctions
-            end
-            tNewMenuEntryAuctions.BuildChildren = function(self)
-               local tSubMenuEntry = SkuOptions:InjectMenuItems(self, {L["Erstellen: 12 Stunden"]}, SkuGenericMenuItem)
-               local tSubMenuEntry = SkuOptions:InjectMenuItems(self, {L["Erstellen: 24 Stunden"]}, SkuGenericMenuItem)
-               local tSubMenuEntry = SkuOptions:InjectMenuItems(self, {L["Erstellen: 48 Stunden"]}, SkuGenericMenuItem)
-            end
-
-            for tNumActions = 1, tNumActionsMax do
-               local tNewMenuEntryAuctions = SkuOptions:InjectMenuItems(self, {tNumActions..L[" mal "]..self.selectTarget.amount}, SkuGenericMenuItem)
-               tNewMenuEntryAuctions.dynamic = true
-               tNewMenuEntryAuctions.numAuctions = tNumActions
-               tNewMenuEntryAuctions.OnEnter = function(self, aValue, aName)
-                  self.selectTarget.numAuctions = self.numAuctions
-               end
-               tNewMenuEntryAuctions.BuildChildren = function(self)
-                  local tSubMenuEntry = SkuOptions:InjectMenuItems(self, {L["Erstellen: 12 Stunden"]}, SkuGenericMenuItem)
-                  local tSubMenuEntry = SkuOptions:InjectMenuItems(self, {L["Erstellen: 24 Stunden"]}, SkuGenericMenuItem)
-                  local tSubMenuEntry = SkuOptions:InjectMenuItems(self, {L["Erstellen: 48 Stunden"]}, SkuGenericMenuItem)
-               end
-            end
-         end         
-      end
+   local function tParseNum(aValue, aName)
+      local tNum = tonumber(aName)
+      if not tNum and aValue and aValue.name then tNum = tonumber(aValue.name) end
+      return tNum
    end
 
+   aSelf.BuildChildren = function(self)
+      -- Preis-Bausteine pro Item halten (überlebt einen Stack-Größen-Wechsel).
+      -- Beim ersten Aufbau mit dem Marktpreis aus der Preis-Historie vorbelegen,
+      -- damit ein sinnvoller Startwert vorgeschlagen wird (frei änderbar).
+      local tCfg = tItemEntry.priceCfg
+      if not tCfg then
+         tCfg = { gold = 0, silver = 0, copper = 0 }
+         local tItemId = aGossipItemTable.itemId
+         if _G[aGossipItemTable.containerFrameName] and _G[aGossipItemTable.containerFrameName].info then
+            tItemId = _G[aGossipItemTable.containerFrameName].info.id or tItemId
+         end
+         if tItemId then
+            local tBest = select(2, SkuCore:AuctionHouseGetAuctionPriceHistoryData(tItemId))
+            if tBest and tBest > 0 then
+               tBest = mfloor(tBest)
+               tCfg.gold, tCfg.silver, tCfg.copper = SplitCoin(tBest)
+            end
+         end
+         tItemEntry.priceCfg = tCfg
+      end
+      -- In den Wertebereich der Listen klemmen, damit GetCurrentValue immer trifft.
+      if (tCfg.gold or 0) > 999 then tCfg.gold = 999 end
+      if (tCfg.silver or 0) > 99 then tCfg.silver = 99 end
+      if (tCfg.copper or 0) > 99 then tCfg.copper = 99 end
+
+      local function tPriceCopper()
+         return CombineCoin(tCfg.gold, tCfg.silver, tCfg.copper)
+      end
+
+      -- Anzahl Auktionen -> Dauer -> Erstellen. WICHTIG (Multisell-Regression-Fix):
+      -- selectTarget hier WIEDER auf den Item-Eintrag setzen — die Münze ist
+      -- isSelect und hat ihn auf den Münz-Knoten gezogen. So feuert die
+      -- Dauer-Auswahl den ORIGINAL-Post über tItemEntry:OnAction (selectTarget =
+      -- Item-Eintrag), exakt wie in v41.06. Über einen tiefen, frisch gebauten
+      -- isSelect-Anzahl-Knoten zu posten brach den Multisell beim Mehrfach-
+      -- Einstellen sofort ab (START -> FAILURE). numAuctions/price liegen auf dem
+      -- Item-Eintrag, von dort liest dessen OnAction.
+      local function tBuildAuctionCountFlow(aParent)
+         local tHeader = SkuOptions:InjectMenuItems(aParent, {L["Anzahl Auktionen"]}, SkuGenericMenuItem)
+         -- Auch die Kopfzeile setzt selectTarget zurück, damit ein versehentliches
+         -- Auswählen nicht über die Münz-OnAction den Münzwert verstellt.
+         tHeader.OnEnter = function(self, aValue, aName) self.selectTarget = tItemEntry end
+         local tAmount = tonumber(tItemEntry.amount) or 1
+         local tNumActionsMax = mfloor((tItemEntry.amountMax or tAmount) / tAmount)
+         if tNumActionsMax < 1 then tNumActionsMax = 1 end
+
+         local function tAddCountEntry(aLabel, aCount)
+            local tEntry = SkuOptions:InjectMenuItems(aParent, {aLabel}, SkuGenericMenuItem)
+            tEntry.dynamic = true
+            tEntry.numAuctions = aCount
+            tEntry.OnEnter = function(self, aValue, aName)
+               -- selectTarget zurück auf den Item-Eintrag (überschreibt den vom
+               -- isSelect-Münzknoten geerbten Wert). Beim Abstieg in die
+               -- Dauer-Einträge wird dieser Wert weitergereicht -> die Dauer-Auswahl
+               -- ruft tItemEntry:OnAction (bewährter Multisell-Pfad).
+               self.selectTarget = tItemEntry
+               tItemEntry.numAuctions = self.numAuctions
+               tItemEntry.price = tPriceCopper()
+            end
+            tEntry.BuildChildren = function(self)
+               SkuOptions:InjectMenuItems(self, {L["Erstellen: 12 Stunden"]}, SkuGenericMenuItem)
+               SkuOptions:InjectMenuItems(self, {L["Erstellen: 24 Stunden"]}, SkuGenericMenuItem)
+               SkuOptions:InjectMenuItems(self, {L["Erstellen: 48 Stunden"]}, SkuGenericMenuItem)
+            end
+         end
+
+         tAddCountEntry(L["Alle ("]..tNumActionsMax..L[" mal "]..tAmount..L[")"], tNumActionsMax)
+         for tNumActions = 1, tNumActionsMax do
+            tAddCountEntry(tNumActions..L[" mal "]..tAmount, tNumActions)
+         end
+      end
+
+      -- Ein Münz-Eintrag im gemeinsamen Gold/Silber/Kupfer-Menü (Geschwister).
+      -- Werteliste 0..aMax, per GetCurrentValue auf den aktuellen (vorbelegten)
+      -- Wert positioniert. ENTER auf einem Wert -> tNode:OnAction (setzt + bleibt
+      -- auf dem Münz-Eintrag, da noStepUpAfterSelect) -> zurück im Münz-Menü.
+      -- RECHTS auf einem Wert -> actionOnEnter greift NICHT, Abstieg in die Kinder
+      -- = Anzahl-Auktionen-Schritt (bestätigt die GESAMTE Preis-Eingabe mit den
+      -- aktuellen tCfg-Werten). Der Wert ist beim Betreten via OnEnter gesetzt.
+      local function tAddCoin(aKey, aLabel, aMax)
+         local tNode = SkuOptions:InjectMenuItems(self, {aLabel..": "..(tCfg[aKey] or 0)}, SkuGenericMenuItem)
+         tNode.dynamic = true
+         tNode.filterable = true
+         tNode.isSelect = true
+         tNode.noStepUpAfterSelect = true
+         tNode.GetCurrentValue = function(s) return tostring(tCfg[aKey] or 0) end
+         tNode.OnAction = function(s, aValue, aName)
+            tCfg[aKey] = tParseNum(aValue, aName) or 0
+            s.name = aLabel..": "..tCfg[aKey]
+            pcall(function() SkuOptions.Voice:OutputStringBTtts(tCfg[aKey].." "..aLabel, true, true, 0.2, nil, nil, nil, 2) end)
+         end
+         tNode.BuildChildren = function(s)
+            for x = 0, aMax do
+               local tValue = SkuOptions:InjectMenuItems(s, {tostring(x)}, SkuGenericMenuItem)
+               tValue.dynamic = true
+               tValue.filterable = true
+               tValue.actionOnEnter = true
+               tValue.OnEnter = function(vself, aV, aN)
+                  tCfg[aKey] = x
+                  tNode.name = aLabel..": "..x
+               end
+               tValue.BuildChildren = function(vself)
+                  tBuildAuctionCountFlow(vself)
+               end
+            end
+         end
+      end
+
+      -- EIN Menü mit Gold/Silber/Kupfer. Jede Münze führt (Pfeil-rechts aus ihrer
+      -- Werteliste) in denselben Anzahl-Auktionen-Schritt.
+      tAddCoin("gold", L["Gold"], 999)
+      tAddCoin("silver", L["Silver"], 99)
+      tAddCoin("copper", L["Copper"], 99)
+   end
+
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Hängt unter einen Ergebnis-Eintrag (aEntry, dessen .data == aData und
+-- aData[19] == die Dubletten-Liste) die Kauf-/Gebots-Untermenüs "Bieten" und
+-- "Kaufen" mit der Stückzahl-Auswahl an. Früher als drei Wort-für-Wort gleiche
+-- Blöcke kopiert: Vollscan-Ergebnisliste, Live-Ergebnisliste (Erstaufbau) und
+-- Live-Ergebnisliste (Anhängen späterer Seiten).
+--
+-- Einziger echter Verhaltensunterschied steckt im KAUFEN-Zweig und hängt davon
+-- ab, WOHER der Eintrag stammt (aFullScanKaufen):
+--   * Vollscan-Eintrag (true): stammt aus dem getAll-Abzug des ganzen Realms —
+--     es gibt KEINE ursprüngliche Such-filterData. Darum beim Kauf per Item-Namen
+--     neu suchen (filterData = nil) und tData.query setzen, damit der Weiterkauf
+--     eine Query-Referenz hat.
+--   * Live-Such-Eintrag (false): stammt aus einer gezielten Suche, deren
+--     filterData bekannt ist → diese wird beim Kauf wiederverwendet.
+-- Der BIETEN-Zweig ist in allen Fällen gleich (nutzt tData.query.filterData).
+local function _AuctionAttachBuyBidChildren(aEntry, aData, aFullScanKaufen)
+   if aData[12] == true then return end
+   aEntry.dynamic = true
+   if not (aData[tAIDIndex["highBidder"]] ~= true or aData[tAIDIndex["buyoutPrice"]] > 0) then
+      return
+   end
+   aEntry.BuildChildren = function(self)
+      if aData[tAIDIndex["highBidder"]] ~= true then
+         local tBidEntry = SkuOptions:InjectMenuItems(self, {L["Bieten"]}, SkuGenericMenuItem)
+         tBidEntry.dynamic = false
+         tBidEntry.data = self.parent.tData
+         tBidEntry.BuildChildren = function(self)
+            self.children = {}
+            for x = 1, #self.parent.data[19] do
+               local tNo = SkuOptions:InjectMenuItems(self, {""..x..L[" Auktionen"]}, SkuGenericMenuItem)
+               tNo.data = self.parent.data
+               tNo.OnAction = function(self, aValue, aName)
+                  local tData = self.data
+                  SkuCore.QueryBuyData = tData
+                  SkuCore.QueryBuyAmount = x
+                  SkuCore.QueryBuyBought = 0
+                  SkuCore.QueryBuyType = 1
+                  SkuCore:AuctionHouseStartQuery(nil, "AUCTION_ITEM_LIST_UPDATE", tData[1],
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin,
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax, 0,
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable,
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality,
+                     false, true, tData.query.filterData, function() end)
+               end
+            end
+         end
+      end
+      if aData[tAIDIndex["buyoutPrice"]] > 0 then
+         local tBuyEntry = SkuOptions:InjectMenuItems(self, {L["Kaufen"]}, SkuGenericMenuItem)
+         tBuyEntry.dynamic = false
+         tBuyEntry.data = self.parent.tData
+         tBuyEntry.BuildChildren = function(self)
+            self.children = {}
+            for x = 1, #self.parent.data[19] do
+               local tNo = SkuOptions:InjectMenuItems(self, {""..x..L[" Auktionen"]}, SkuGenericMenuItem)
+               tNo.data = self.parent.data
+               tNo.OnAction = function(self, aValue, aName)
+                  local tData = self.data
+                  local tFilterData
+                  if aFullScanKaufen then
+                     tData.query = self.data
+                     tFilterData = nil
+                  else
+                     tFilterData = tData.query.filterData
+                  end
+                  SkuCore.QueryBuyData = tData
+                  SkuCore.QueryBuyAmount = x
+                  SkuCore.QueryBuyBought = 0
+                  SkuCore.QueryBuyType = 2
+                  SkuCore:AuctionHouseStartQuery(nil, "AUCTION_ITEM_LIST_UPDATE", tData[1],
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin,
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax, 0,
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable,
+                     SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality,
+                     false, true, tFilterData, function() end)
+               end
+            end
+         end
+      end
+   end
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
@@ -1785,9 +2927,15 @@ function SkuCore:AuctionHouseBuildItemFullScanDBMenu(aParent, categoryIndex, sub
                      end
                   end
 
-                  if tRecord[6] >= lmin and tRecord[6] <= lmax
+                  -- Nil-Schutz: Stufe (6) bzw. Qualität (4) können trotz Reparatur
+                  -- oben noch nil sein (GetItemQualityByID liefert manchmal nil).
+                  -- Ohne Coerce bräche der Vergleich den ganzen Menüaufbau ab —
+                  -- der Zwilling in SECTION 7 schützt die Stufe bereits.
+                  local tFsLvl  = tRecord[6] or 0
+                  local tFsQual = tRecord[4] or 0
+                  if tFsLvl >= lmin and tFsLvl <= lmax
                      and (isuse == false or (isuse == true and tRecord[5] == true))
-                     and tRecord[4] >= qmin
+                     and tFsQual >= qmin
                   then
                      tHasEntries = true
                      local tName = SkuCore:AuctionItemNameFormat(tRecord)
@@ -1820,58 +2968,21 @@ function SkuCore:AuctionHouseBuildItemFullScanDBMenu(aParent, categoryIndex, sub
          return
       end
    
-      tCurrentDBCleanSorted = {}
-   
-      if SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy == 1 or not SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy then
-         for k, v in SkuSpairs(tCurrentDBClean, 
-            function(t,a,b) 
-               return t[b].pricePerItem.buy > t[a].pricePerItem.buy
-            end) 
-         do 
-            table.insert(tCurrentDBCleanSorted, {name = v.name, dupes = v.dupes, pricePerItem = v.pricePerItem, level = v.level, query = v.query,})
-         end
-      elseif SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy == 2 then
-         for k, v in SkuSpairs(tCurrentDBClean, 
-            function(t,a,b) 
-               return t[b].pricePerAuction.buy > t[a].pricePerAuction.buy
-            end) 
-         do 
-            table.insert(tCurrentDBCleanSorted, {name = v.name, dupes = v.dupes, pricePerAuction = v.pricePerAuction, level = v.level, query = v.query,})
-         end
-      elseif SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy == 3 then
-         for k, v in SkuSpairs(tCurrentDBClean, 
-            function(t,a,b) 
-               return t[b].pricePerItem.bid > t[a].pricePerItem.bid
-            end) 
-         do 
-            table.insert(tCurrentDBCleanSorted, {name = v.name, dupes = v.dupes, pricePerItem = v.pricePerItem, level = v.level, query = v.query,})
-         end      
-      elseif SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy == 4 then
-         for k, v in SkuSpairs(tCurrentDBClean, 
-            function(t,a,b) 
-               return t[b].pricePerAuction.bid > t[a].pricePerAuction.bid
-            end) 
-         do 
-            table.insert(tCurrentDBCleanSorted, {name = v.name, dupes = v.dupes, pricePerAuction = v.pricePerAuction, level = v.level, query = v.query,})
-         end
-   
-      elseif SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy == 5 then
-         for k, v in SkuSpairs(tCurrentDBClean, 
-            function(t,a,b) 
-               return t[b].level < t[a].level
-            end) 
-         do 
-            table.insert(tCurrentDBCleanSorted, {name = v.name, dupes = v.dupes, pricePerAuction = v.pricePerAuction, level = v.level, query = v.query,})
-         end
-      elseif SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy == 6 then
-         for k, v in SkuSpairs(tCurrentDBClean, 
-            function(t,a,b) 
-               return t[b].level > t[a].level
-            end) 
-         do 
-            table.insert(tCurrentDBCleanSorted, {name = v.name, dupes = v.dupes, pricePerAuction = v.pricePerAuction, level = v.level, query = v.query,})
-         end
-      end
+      -- In-Place-Sort wie im Live-Listen-Pfad (AuctionGroupResults): ersetzt die
+      -- frühere Kopie-pro-Eintrag über sechs SkuSpairs-Zweige. Reihenfolge bleibt
+      -- identisch (gleiche SortBy-Bedeutung, gleiche Vergleiche; der Folge-Loop
+      -- nutzt nur name/dupes/level, die alle erhalten bleiben).
+      tCurrentDBCleanSorted = tCurrentDBClean
+      local tSortBy = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy or 1
+      local tComparators = {
+         [1] = function(a, b) return a.pricePerItem.buy    < b.pricePerItem.buy    end,
+         [2] = function(a, b) return a.pricePerAuction.buy < b.pricePerAuction.buy end,
+         [3] = function(a, b) return a.pricePerItem.bid    < b.pricePerItem.bid    end,
+         [4] = function(a, b) return a.pricePerAuction.bid < b.pricePerAuction.bid end,
+         [5] = function(a, b) return (a.level or 0) > (b.level or 0) end,
+         [6] = function(a, b) return (a.level or 0) < (b.level or 0) end,
+      }
+      table.sort(tCurrentDBCleanSorted, tComparators[tSortBy] or tComparators[1])
    
       for tIndex, tDataTmp in pairs(tCurrentDBCleanSorted) do
          local tData = tDataTmp.dupes[1]
@@ -1896,89 +3007,7 @@ function SkuCore:AuctionHouseBuildItemFullScanDBMenu(aParent, categoryIndex, sub
                   return select(2, SkuCore:AuctionBuildItemTooltip(SkuOptions.currentMenuPosition.data, SkuOptions.currentMenuPosition.tIndex, true, true))
                end
    
-               if tData[12] ~= true then
-                  tNewMenuEntryCategorySubSubItem.dynamic = true
-                  if tData[tAIDIndex["highBidder"]] ~= true or tData[tAIDIndex["buyoutPrice"]] > 0 then
-                     tNewMenuEntryCategorySubSubItem.BuildChildren = function(self)
-                        if tData[tAIDIndex["highBidder"]] ~= true then
-                           tNewMenuEntryCOption = SkuOptions:InjectMenuItems(self, {L["Bieten"]}, SkuGenericMenuItem)
-                           tNewMenuEntryCOption.dynamic = false
-                           tNewMenuEntryCOption.data = self.parent.tData
-                           tNewMenuEntryCOption.BuildChildren = function(self)
-                              self.children = {}
-                              for x = 1, #self.parent.data[19] do
-                                 tNewMenuEntryCOptionNo = SkuOptions:InjectMenuItems(self, {""..x..L[" Auktionen"]}, SkuGenericMenuItem)
-                                 tNewMenuEntryCOptionNo.data = self.parent.data
-                                 tNewMenuEntryCOptionNo.OnAction = function(self, aValue, aName)
-                                    local tData = self.data
-
-                                    SkuCore.QueryBuyData = tData
-                                    SkuCore.QueryBuyAmount = x
-                                    SkuCore.QueryBuyBought = 0
-                                    SkuCore.QueryBuyType = 1
-
-                                    SkuCore:AuctionHouseStartQuery(
-                                       nil, 
-                                       "AUCTION_ITEM_LIST_UPDATE", 
-                                       tData[1], 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin, 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax, 
-                                       0, 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable, 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality, 
-                                       false, 
-                                       true, 
-                                       tData.query.filterData,
-                                       function()
-
-                                       end            
-                                    )
-
-                                 end
-                              end
-                           end
-                        end
-               
-                        if tData[tAIDIndex["buyoutPrice"]] > 0 then
-                           tNewMenuEntryCOption = SkuOptions:InjectMenuItems(self, {L["Kaufen"]}, SkuGenericMenuItem)
-                           tNewMenuEntryCOption.dynamic = false
-                           tNewMenuEntryCOption.data = self.parent.tData
-                           tNewMenuEntryCOption.BuildChildren = function(self)
-                              self.children = {}
-                              for x = 1, #self.parent.data[19] do
-                                 tNewMenuEntryCOptionNo = SkuOptions:InjectMenuItems(self, {""..x..L[" Auktionen"]}, SkuGenericMenuItem)
-                                 tNewMenuEntryCOptionNo.data = self.parent.data
-                                 tNewMenuEntryCOptionNo.OnAction = function(self, aValue, aName)
-                                    local tData = self.data
-                                    tData.query = self.data
-                                    SkuCore.QueryBuyData = tData
-                                    SkuCore.QueryBuyAmount = x
-                                    SkuCore.QueryBuyBought = 0
-                                    SkuCore.QueryBuyType = 2
-
-                                    SkuCore:AuctionHouseStartQuery(
-                                       nil, 
-                                       "AUCTION_ITEM_LIST_UPDATE", 
-                                       tData[1], 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin, 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax, 
-                                       0, 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable, 
-                                       SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality, 
-                                       false, 
-                                       true, 
-                                       nil,--tData.query.filterData,
-                                       function()
-
-                                       end            
-                                    )
-                                 end
-                              end
-                           end
-                        end
-                     end
-                  end
-               end
+               _AuctionAttachBuyBidChildren(tNewMenuEntryCategorySubSubItem, tData, true)
             end
          end
       end
@@ -2033,6 +3062,7 @@ function SkuCore:AuctionHouseBuildItemDBMenu(self, categoryIndex, subCategoryInd
             function()
                self.BuildChildren(self)
                C_Timer.After(0.01, function()
+                  if not SkuOptions.currentMenuPosition then return end
                   if SkuOptions.currentMenuPosition.name == L["Warten"] then
                      SkuOptions.currentMenuPosition:OnUpdate(self)
                   else
@@ -2041,6 +3071,7 @@ function SkuCore:AuctionHouseBuildItemDBMenu(self, categoryIndex, subCategoryInd
                end)
             end
          )
+         SkuCore.QueryResultsHost = self
          -- Sofort-Rebuild: nach StartQuery ist QueryRunning=true,
          -- also "Warten"-Eintrag anzeigen statt "leer". Der Lade-Sound
          -- im OnUpdate-Ticker greift nur bei "Warten" — daher wichtig.
@@ -2093,6 +3124,7 @@ function SkuCore:AuctionHouseBuildItemDBMenu(self, categoryIndex, subCategoryInd
                      function()
                         self.BuildChildren(self)
                         C_Timer.After(0.01, function()
+                           if not SkuOptions.currentMenuPosition then return end
                            if SkuOptions.currentMenuPosition.name == L["Warten"] then
                               SkuOptions.currentMenuPosition:OnUpdate(self)
                            else
@@ -2101,6 +3133,7 @@ function SkuCore:AuctionHouseBuildItemDBMenu(self, categoryIndex, subCategoryInd
                         end)
                      end
                   )
+                  SkuCore.QueryResultsHost = self
                   -- Sofort-Rebuild: "Warten" + Ladeton schon beim ersten
                   -- Aufrufen statt erst nach Zurück-und-vor-Navigation.
                   self.children = {}
@@ -2117,10 +3150,217 @@ function SkuCore:AuctionHouseBuildItemDBMenu(self, categoryIndex, subCategoryInd
 
 end
 
+-- ===========================================================================
+-- SECTION 7 — RESULT LIST BUILDING
+-- Turns the frozen, append-only browse snapshot (QueryResultsDB) into the
+-- spoken results menu: grouping/dedupe, per-entry creation, silent append of
+-- later pages, and the results menu builder.
+-- ===========================================================================
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Gruppiert QueryResultsDB nach Item-Namen zu einer (nach dem aktuellen
+-- Filter) sortierten Liste eindeutiger Gegenstände, jeder mit seinen
+-- 'dupes'-Auktionen. Ausgelagert, damit Erstaufbau und das stille
+-- Nachladen weiterer Seiten (AuctionResultsAppend) dieselbe Logik nutzen.
+function SkuCore:AuctionGroupResults()
+   local tCurrentDBClean = {}
+   local tNameIndex = {}
+   for tIndex, tRecord in pairs(QueryResultsDB) do
+      if tRecord and tRecord[1] then
+         local tName = SkuCore:AuctionItemNameFormat(tRecord)
+         local existingIdx = tNameIndex[tName]
+         if existingIdx then
+            local dupes = tCurrentDBClean[existingIdx].dupes
+            dupes[#dupes + 1] = tRecord
+         else
+            local tLevel = tRecord[6]
+            if not tLevel or tLevel == 0 or tLevel > 10000 then
+               tLevel = select(4, GetItemInfo(tRecord[17])) or 0
+            end
+            local entry = {
+               name = tName,
+               level = tLevel,
+               pricePerItem = SkuCore:AuctionGetPricePerItem(tRecord),
+               pricePerAuction = { bid = tRecord[8], buy = tRecord[10] },
+               dupes = { tRecord },
+               query = tRecord.query,
+            }
+            tCurrentDBClean[#tCurrentDBClean + 1] = entry
+            tNameIndex[tName] = #tCurrentDBClean
+         end
+      end
+   end
+
+   -- Sortierung wie im Original (AuctionHouseResultsMenuBuilder): nach der
+   -- SortBy-Einstellung des Nutzers, Default 1 = Stückpreis aufsteigend.
+   -- Wichtig: Erstaufbau, Nachladen (AuctionResultsAppend) und erneutes
+   -- Betreten müssen DENSELBEN Vergleich nutzen, sonst springt die
+   -- Reihenfolge.
+   local tSortBy = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy or 1
+   local tComparators = {
+      [1] = function(a, b) return a.pricePerItem.buy    < b.pricePerItem.buy    end,
+      [2] = function(a, b) return a.pricePerAuction.buy < b.pricePerAuction.buy end,
+      [3] = function(a, b) return a.pricePerItem.bid    < b.pricePerItem.bid    end,
+      [4] = function(a, b) return a.pricePerAuction.bid < b.pricePerAuction.bid end,
+      [5] = function(a, b) return (a.level or 0) > (b.level or 0) end,
+      [6] = function(a, b) return (a.level or 0) < (b.level or 0) end,
+   }
+   table.sort(tCurrentDBClean, tComparators[tSortBy] or tComparators[1])
+   return tCurrentDBClean
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Baut EINEN Ergebnis-Menüeintrag (ein zusammengefasster Gegenstand mit
+-- seinen 'dupes'-Auktionen) im Eltern-Menü und gibt ihn zurück. Wird vom
+-- Erstaufbau und vom stillen Nachladen (AuctionResultsAppend) genutzt.
+-- HINWEIS: Die Erzeugungslogik existiert vorerst auch noch inline im
+-- AuctionHouseResultsMenuBuilder; eine spätere Aufräum-Runde sollte den
+-- Builder ebenfalls auf diesen Helper umstellen.
+function SkuCore:AuctionResultsCreateEntry(aParent, tDataTmp, tIndex)
+   local tData = tDataTmp.dupes[1]
+   tData[19] = tDataTmp.dupes
+   tData[20] = tDataTmp.level
+   if not (tData and tData[1]) then
+      return nil
+   end
+
+   local tFilter = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter
+   local tWithLevelGlobal = (tFilter.SortBy == 5 or tFilter.SortBy == 6
+      or tFilter.LevelMin or tFilter.LevelMax) and true or nil
+
+   local tNewMenuItemName = ""
+   if #tData[19] > 1 then
+      tNewMenuItemName = #tData[19]..L[" mal "]
+   end
+   local tDisplayName
+   if tWithLevelGlobal then
+      tDisplayName = tNewMenuItemName .. SkuCore:AuctionItemNameFormat(tData, nil, true)
+   else
+      tDisplayName = tNewMenuItemName .. tDataTmp.name
+   end
+
+   local tEntry = SkuOptions:InjectMenuItems(aParent, {tDisplayName}, SkuGenericMenuItem)
+   tEntry.dynamic = false
+   tEntry.data = tData
+   tEntry.tIndex = tIndex
+   tEntry.textFull = function()
+      return select(2, SkuCore:AuctionBuildItemTooltip(SkuOptions.currentMenuPosition.data, SkuOptions.currentMenuPosition.tIndex, true, true))
+   end
+
+   _AuctionAttachBuyBidChildren(tEntry, tData, false)
+
+   return tEntry
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Hängt Ergebnisse späterer Scan-Seiten STILL an die bereits offene Liste
+-- an (append-only): bereits gezeigte Gegenstände wachsen nur in ihrer
+-- Auktions-Anzahl (Label aktualisiert), neue Gegenstände kommen ans Ende.
+-- Dadurch verschiebt sich die Cursor-Position des Nutzers nicht. Setzt
+-- voraus, dass der Server nach Stückpreis sortiert (SortAuctionSetSort
+-- "unitprice"), sodass spätere (teurere) Seiten sauber hinten anschließen.
+function SkuCore:AuctionResultsAppend()
+   local aParent = SkuCore.QueryResultsParent
+   if not aParent then
+      return
+   end
+
+   -- Live filter (replaces the old "skip appending while filtering" guard):
+   -- if the user is parked on THIS results list with an active first-letter
+   -- filter, append new items into the filter's unfiltered base and refresh the
+   -- visible filtered subset in place (cursor preserved, nothing re-announced),
+   -- so the filtered list keeps growing as the scan streams in — and clearing
+   -- the filter later still shows the complete list. If no filter is active (or
+   -- it is on another menu), this is a plain append into aParent.children.
+   -- ApplyFilter stores its base in a Core.lua file-local we reach via
+   -- GetActiveFilterBase; new entries are created into that base by pointing
+   -- aParent.children at it for the duration of the build.
+   local tFilterBase = nil
+   if SkuOptions.GetActiveFilterBase and SkuOptions.currentMenuPosition
+      and SkuOptions.currentMenuPosition.parent == aParent then
+      tFilterBase = SkuOptions:GetActiveFilterBase()
+   end
+
+   SkuCore.QueryResultsByName = SkuCore.QueryResultsByName or {}
+   local tSorted = SkuCore:AuctionGroupResults()
+   local tFilter = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter
+   local tWithLevelGlobal = (tFilter.SortBy == 5 or tFilter.SortBy == 6
+      or tFilter.LevelMin or tFilter.LevelMax) and true or nil
+
+   local tSavedView
+   if tFilterBase then
+      tSavedView = aParent.children
+      aParent.children = tFilterBase
+   end
+
+   local tNextIndex = (aParent.children and #aParent.children) or 0
+   for i = 1, #tSorted do
+      local tDataTmp = tSorted[i]
+      local tExisting = SkuCore.QueryResultsByName[tDataTmp.name]
+      if tExisting then
+         local tData = tDataTmp.dupes[1]
+         tData[19] = tDataTmp.dupes
+         tData[20] = tDataTmp.level
+         tExisting.data = tData
+         local tPrefix = ""
+         if #tDataTmp.dupes > 1 then
+            tPrefix = #tDataTmp.dupes..L[" mal "]
+         end
+         if tWithLevelGlobal then
+            tExisting.name = tPrefix .. SkuCore:AuctionItemNameFormat(tData, nil, true)
+         else
+            tExisting.name = tPrefix .. tDataTmp.name
+         end
+      else
+         tNextIndex = tNextIndex + 1
+         local tEntry = SkuCore:AuctionResultsCreateEntry(aParent, tDataTmp, tNextIndex)
+         if tEntry then
+            SkuCore.QueryResultsByName[tDataTmp.name] = tEntry
+         end
+      end
+   end
+
+   if tFilterBase then
+      -- Restore the filtered view reference and rebuild it from the now-grown
+      -- base so newly-matching items appear (append-only, cursor preserved).
+      aParent.children = tSavedView
+      SkuOptions:RefreshActiveFilterView(aParent)
+   end
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Fortschritts-Ansage beim aktiven Buchstaben-Filter: solange auf der
+-- Ergebnisliste ein Filter aktiv ist, NOCH KEIN Treffer sichtbar ist und der
+-- paginierte Scan weiterläuft, spricht der OnUpdate-Ticker etwa alle 10 s
+-- "x von y Seiten durchsucht". So weiß der Nutzer, dass er noch warten soll,
+-- statt zu glauben, der Gegenstand fehle — der Scan-Fertig-Ton bleibt das
+-- "nicht in dieser Liste"-Signal. Gibt true zurück, wenn etwas angesagt wurde.
+function SkuCore:AuctionAnnounceFilterProgress()
+   -- nur bei laufendem, NICHT-getAll (paginiertem) Scan
+   if SkuCore.AuctionScan.state == "idle" then return false end
+   if SkuCore.QueryData and SkuCore.QueryData[tQAIindex.getAll] == true then return false end
+   -- nur wenn ein Buchstaben-Filter aktiv ist
+   if not (SkuOptions.Filterstring and string.len(SkuOptions.Filterstring) > 1) then return false end
+   -- nur wenn der Nutzer auf GENAU dieser gefilterten Ergebnisliste steht
+   local tParent = SkuCore.QueryResultsParent
+   if not tParent or not tParent.children then return false end
+   if not (SkuOptions.currentMenuPosition
+      and SkuOptions.currentMenuPosition.parent == tParent) then return false end
+   -- nur solange der Filter 0 Treffer zeigt (nur der "Filter;..."-Kopf übrig)
+   if #tParent.children > 1 then return false end
+   -- Seitenzahlen müssen bekannt sein
+   local tCur = SkuCore.QueryCurrentPage or 0
+   local tMax = SkuCore.QueryMaxPage or 0
+   if tMax <= 0 then return false end
+   SkuOptions.Voice:OutputStringBTtts(
+      string.format(L["%s von %s Seiten durchsucht"], tCur, tMax),
+      false, true, 0.1, nil, nil, nil, 2)
+   return true
+end
+
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AuctionHouseResultsMenuBuilder(aParent)
    dprint("AuctionHouseResultsMenuBuilder", aParent.name)
-   if SkuCore.QueryRunning == true then
+   if SkuCore.AuctionScan.state ~= "idle" and SkuCore.QueryResultsPartialReady ~= true then
       tNewMenuEntryCategorySubItem = SkuOptions:InjectMenuItems(aParent, {L["Warten"]}, SkuGenericMenuItem)
       tNewMenuEntryCategorySubItem.dynamic = false
       --OnEnterAllFlag = nil
@@ -2129,60 +3369,17 @@ function SkuCore:AuctionHouseResultsMenuBuilder(aParent)
          tNewMenuEntryCategorySubItem = SkuOptions:InjectMenuItems(aParent, {L["leer"]}, SkuGenericMenuItem)
          tNewMenuEntryCategorySubItem.dynamic = false
       else
-         -- Performance: Hash-Map für Namen-Lookup, statt linearer
-         -- Suche durch tCurrentDBClean für jeden Eintrag (O(n²) → O(n)).
-         -- Bei FullScan-Ergebnissen mit ~1000+ Items spart das deutlich.
-         local tCurrentDBClean = {}
-         local tNameIndex = {}
-         for tIndex, tRecord in pairs(QueryResultsDB) do
-            if tRecord and tRecord[1] then
-               local tName = SkuCore:AuctionItemNameFormat(tRecord)
-               local existingIdx = tNameIndex[tName]
-               if existingIdx then
-                  local dupes = tCurrentDBClean[existingIdx].dupes
-                  dupes[#dupes + 1] = tRecord
-               else
-                  -- Use the required-level value already returned by the
-                  -- scan (GetAuctionItemInfo field 6) instead of calling
-                  -- GetItemInfo again per item. GetItemInfo triggers async
-                  -- server lookups on cache misses and is by far the worst
-                  -- offender when building the browse menu from a large
-                  -- FullScan result. Fall back to GetItemInfo only if the
-                  -- record genuinely lacks a level (e.g. partially-scanned
-                  -- legacy entries from a previous Sku version).
-                  local tLevel = tRecord[6]
-                  if not tLevel or tLevel == 0 or tLevel > 10000 then
-                     tLevel = select(4, GetItemInfo(tRecord[17])) or 0
-                  end
-                  local entry = {
-                     name = tName,
-                     level = tLevel,
-                     pricePerItem = SkuCore:AuctionGetPricePerItem(tRecord),
-                     pricePerAuction = { bid = tRecord[8], buy = tRecord[10] },
-                     dupes = { tRecord },
-                     query = tRecord.query,
-                  }
-                  tCurrentDBClean[#tCurrentDBClean + 1] = entry
-                  tNameIndex[tName] = #tCurrentDBClean
-               end
-            end
-         end
-         
-         -- In-Place-Sort statt Kopie-pro-Eintrag: spart ~N Tabellen-
-         -- Allokationen bei großen Resultaten. tCurrentDBClean ist
-         -- bereits ein flaches Array (1..N), table.sort O(n log n).
-         local tSortBy = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.SortBy or 1
-         local tComparators = {
-            [1] = function(a, b) return a.pricePerItem.buy    < b.pricePerItem.buy    end,
-            [2] = function(a, b) return a.pricePerAuction.buy < b.pricePerAuction.buy end,
-            [3] = function(a, b) return a.pricePerItem.bid    < b.pricePerItem.bid    end,
-            [4] = function(a, b) return a.pricePerAuction.bid < b.pricePerAuction.bid end,
-            [5] = function(a, b) return (a.level or 0) > (b.level or 0) end,
-            [6] = function(a, b) return (a.level or 0) < (b.level or 0) end,
-         }
-         table.sort(tCurrentDBClean, tComparators[tSortBy] or tComparators[1])
-         tCurrentDBCleanSorted = tCurrentDBClean
-      
+         -- Gruppieren (Dubletten je Name zusammenfassen) + sortieren über den
+         -- gemeinsamen Helfer — exakt derselbe Code wie der Nachlade-Pfad
+         -- (AuctionResultsAppend → AuctionGroupResults). Früher stand er hier
+         -- inline kopiert, was bei einer Abweichung die Cursor-Reihenfolge
+         -- hätte springen lassen.
+         tCurrentDBCleanSorted = SkuCore:AuctionGroupResults()
+
+         -- Zustand für stilles Nachladen weiterer Seiten merken.
+         SkuCore.QueryResultsByName = {}
+         SkuCore.QueryResultsParent = aParent
+
          -- "tWithLevel" einmal außerhalb der Schleife auswerten
          -- (Filter ändert sich nicht pro Item).
          local tFilter = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter
@@ -2213,111 +3410,70 @@ function SkuCore:AuctionHouseResultsMenuBuilder(aParent)
                   tNewMenuEntryCategorySubSubItem.dynamic = false
                   tNewMenuEntryCategorySubSubItem.data = tData
                   tNewMenuEntryCategorySubSubItem.tIndex = tIndex
-                  tNewMenuEntryCategorySubSubItem.textFull = function() 
+                  SkuCore.QueryResultsByName[tDataTmp.name] = tNewMenuEntryCategorySubSubItem
+                  tNewMenuEntryCategorySubSubItem.textFull = function()
                      return select(2, SkuCore:AuctionBuildItemTooltip(SkuOptions.currentMenuPosition.data, SkuOptions.currentMenuPosition.tIndex, true, true))
                   end
       
-                  if tData[12] ~= true then
-                     tNewMenuEntryCategorySubSubItem.dynamic = true
-                     if tData[tAIDIndex["highBidder"]] ~= true or tData[tAIDIndex["buyoutPrice"]] > 0 then
-                        tNewMenuEntryCategorySubSubItem.BuildChildren = function(self)
-                           if tData[tAIDIndex["highBidder"]] ~= true then
-                              tNewMenuEntryCOption = SkuOptions:InjectMenuItems(self, {L["Bieten"]}, SkuGenericMenuItem)
-                              tNewMenuEntryCOption.dynamic = false
-                              tNewMenuEntryCOption.data = self.parent.tData
-                              tNewMenuEntryCOption.BuildChildren = function(self)
-                                 self.children = {}
-                                 for x = 1, #self.parent.data[19] do
-                                    tNewMenuEntryCOptionNo = SkuOptions:InjectMenuItems(self, {""..x..L[" Auktionen"]}, SkuGenericMenuItem)
-                                    tNewMenuEntryCOptionNo.data = self.parent.data
-                                    tNewMenuEntryCOptionNo.OnAction = function(self, aValue, aName)
-                                       local tData = self.data
-
-                                       SkuCore.QueryBuyData = tData
-                                       SkuCore.QueryBuyAmount = x
-                                       SkuCore.QueryBuyBought = 0
-                                       SkuCore.QueryBuyType = 1
-
-                                       SkuCore:AuctionHouseStartQuery(
-                                          nil, 
-                                          "AUCTION_ITEM_LIST_UPDATE", 
-                                          tData[1], 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin, 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax, 
-                                          0, 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable, 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality, 
-                                          false, 
-                                          true, 
-                                          tData.query.filterData,
-                                          function()
-
-                                          end            
-                                       )
-                                    end
-                                 end
-                              end
-                           end
-                  
-                           if tData[tAIDIndex["buyoutPrice"]] > 0 then
-                              tNewMenuEntryCOption = SkuOptions:InjectMenuItems(self, {L["Kaufen"]}, SkuGenericMenuItem)
-                              tNewMenuEntryCOption.dynamic = false
-                              tNewMenuEntryCOption.data = self.parent.tData
-                              tNewMenuEntryCOption.BuildChildren = function(self)
-                                 self.children = {}
-                                 for x = 1, #self.parent.data[19] do
-                                    tNewMenuEntryCOptionNo = SkuOptions:InjectMenuItems(self, {""..x..L[" Auktionen"]}, SkuGenericMenuItem)
-                                    tNewMenuEntryCOptionNo.data = self.parent.data
-                                    tNewMenuEntryCOptionNo.OnAction = function(self, aValue, aName)
-                                       local tData = self.data
-
-                                       SkuCore.QueryBuyData = tData
-                                       SkuCore.QueryBuyAmount = x
-                                       SkuCore.QueryBuyBought = 0
-                                       SkuCore.QueryBuyType = 2
-
-                                       SkuCore:AuctionHouseStartQuery(
-                                          nil, 
-                                          "AUCTION_ITEM_LIST_UPDATE", 
-                                          tData[1], 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin, 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMax, 
-                                          0, 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.Usable, 
-                                          SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.MinQuality, 
-                                          false, 
-                                          true, 
-                                          tData.query.filterData,
-                                          function()
-
-                                          end            
-                                       )
-                                    end
-                                 end
-                              end
-                           end
-                        end
-                     end
-                  end
+                  _AuctionAttachBuyBidChildren(tNewMenuEntryCategorySubSubItem, tData, false)
                end
             end
          end
       end
 end
 
+-- ===========================================================================
+-- SECTION 8 — SCANNER / QUERY ENGINE & AUCTION RESULT EVENTS
+-- The paged/getAll query driver (Reset/StartQuery) and the result-stream event
+-- handlers (OWNED / BIDDER / ITEM_LIST_UPDATE, split into the LIST scan path
+-- and the BUY re-find path). Coordinated by the AuctionScan state machine
+-- (AuctionScanSetState below): idle / waiting / paging, mode browse/buy/getAll.
+-- ===========================================================================
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Single source of truth for the scanner's lifecycle. Collapses the scattered
+-- QueryRunning / QueryWaitingPage booleans into one named state so illegal
+-- combinations are unrepresentable and every transition is logged in one place.
+--   "idle"    — no scan in flight
+--   "waiting" — a page (or getAll) query is out, awaiting its complete response
+--   "paging"  — a page was fully ingested; more pages remain; awaiting the
+--               throttle before the ticker sends the next page
+-- aMode (optional) records what kind of scan is running: "browse" | "buy" |
+-- "getAll" (cleared to nil on idle). Post-scan history serialization is tracked
+-- separately by QuerySerializeRunning — it runs after the scan is already idle.
+function SkuCore:AuctionScanSetState(aState, aMode)
+   local SC = SkuCore.AuctionScan
+   local tPrev = SC.state
+   SC.state = aState
+   if aState == "idle" then
+      SC.mode = nil
+   elseif aMode ~= nil then
+      SC.mode = aMode
+   end
+end
+
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AuctionHouseResetQuery(aForce)
    dprint("AuctionHouseResetQuery")
-   if SkuCore.QueryRunning == true and SkuCore.QueryData[7] == true and aForce ~= true then
+   if SkuCore.AuctionScan.state ~= "idle" and SkuCore.QueryData[7] == true and aForce ~= true then
       return
    end
 
-   SkuCore.QueryRunning = false
+   SkuCore:AuctionScanSetState("idle")
    SkuCore.QueryCurrentType = ""
    SkuCore.QueryCurrentPage = nil
    SkuCore.QueryMaxPage = nil
    SkuCore.QueryData = {}
    SkuCore.QueryCallback = nil
+   SkuCore.QuerySinglePage = nil
+   -- Laufenden getAll-Ingest abbrechen (z.B. AH geschlossen mitten im Scan),
+   -- damit der Chunk-Treiber beim nächsten OnUpdate nicht eine veraltete,
+   -- inzwischen geänderte Liste weiterliest. AuctionFullScanFinishIngest setzt
+   -- ihn ohnehin selbst auf nil, bevor es hierher (AuctionScanFinish) kommt.
+   SkuCore.FullScanIngest = nil
+   -- Inkrementelles Nachladen beenden: gebaute Liste bleibt stehen, aber
+   -- es darf nichts mehr angehängt werden (Host/Flag weg).
+   SkuCore.QueryResultsPartialReady = nil
+   SkuCore.QueryResultsHost = nil
    --[[
    SkuCore.QueryBuyData = nil
    SkuCore.QueryBuyType = nil
@@ -2330,8 +3486,58 @@ function SkuCore:AuctionHouseResetQuery(aForce)
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
-function SkuCore:AuctionHouseStartQuery(aContinue, aType, aFilterText, aFilterMinLevel, aFilterMaxLevel, aFilterPage, aFilterUsable, aFilterRarity, aFilterGetAll, aFilterExactMatch, aFilterFilterData, aCallback)
-   if SkuCore.QueryRunning == true and SkuCore.QueryData[7] == true then
+-- Canonical scan teardown. Every scan END — browse complete, getAll complete,
+-- watchdog abort, AH closed — routes through here, so there is one place that
+-- returns the scanner to idle (which also stops the OnUpdate ticker, since it
+-- only runs while state ~= "idle") and one "finished {reason}" breadcrumb.
+-- The breadcrumb is logged only if a scan was actually active, so an AH-close
+-- (or any reset) while already idle stays quiet. Restart-resets inside
+-- StartQuery and the buy-flow / menu pre-resets (SECTIONs 3 and 6) are NOT scan
+-- ends and keep calling AuctionHouseResetQuery directly.
+function SkuCore:AuctionScanFinish(aReason, aForce)
+   local tWasActive = SkuCore.AuctionScan.state ~= "idle"
+   if tWasActive then
+      dprint("auction.scan", "finished", { reason = aReason })
+   end
+   SkuCore:AuctionHouseResetQuery(aForce)
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- True, wenn der Menü-Cursor gerade IN der Ergebnisliste dieses Scans steht,
+-- d.h. currentMenuPosition ist ein Nachfahre des Hosts (der "Warten"-Platzhalter
+-- und alle Ergebniszeilen hängen als Kinder am Host). Sitzt der Cursor auf dem
+-- Item-Eintrag selbst (== Host) oder auf einem Geschwister-Item — der Normalfall,
+-- wenn der Scan nur als Prefetch beim Überfahren des Eintrags läuft — ist das
+-- Ergebnis false. Damit kann der Abschluss-Ton unterdrückt werden, solange der
+-- Nutzer nicht in genau dieser Ergebnisliste navigiert.
+function SkuCore:AuctionCursorInResults(aHost)
+   if not aHost then return false end
+   local n = SkuOptions and SkuOptions.currentMenuPosition
+   for _ = 1, 8 do
+      if not (n and n.parent) then break end
+      if n.parent == aHost then return true end
+      n = n.parent
+   end
+   return false
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- aSinglePage (optional): only fetch the requested page, do not auto-advance to
+-- further pages. Used by strategy buy, which reads the live list directly and
+-- only needs the cheapest server-sorted page. Reset to nil on every fresh query.
+function SkuCore:AuctionHouseStartQuery(aContinue, aType, aFilterText, aFilterMinLevel, aFilterMaxLevel, aFilterPage, aFilterUsable, aFilterRarity, aFilterGetAll, aFilterExactMatch, aFilterFilterData, aCallback, aSinglePage)
+   -- KAUF-SCHUTZ: Während ein Kauf vorbereitet ("settling") oder scharf
+   -- ("trigger") ist, KEINE neue Query absetzen. Eine Query würde die
+   -- Server-Liste neu aufbauen und den bereits ermittelten Kauf-Index ungültig
+   -- machen → genau das beobachtete No-Op (Gebot auf falschen Index, kein
+   -- Geldabzug). Nach Abschluss/Abbruch des Kaufs (active=false) sind Queries
+   -- wieder frei (auch der Retry- und der Nächster-Artikel-Requery laufen dann).
+   if SkuCore.AuctionSecureBuy and SkuCore.AuctionSecureBuy.active
+      and (SkuCore.AuctionSecureBuy.stage == "settling" or SkuCore.AuctionSecureBuy.stage == "trigger") then
+      return false
+   end
+
+   if SkuCore.AuctionScan.state ~= "idle" and SkuCore.QueryData[7] == true then
       return false
    end
 
@@ -2351,14 +3557,25 @@ function SkuCore:AuctionHouseStartQuery(aContinue, aType, aFilterText, aFilterMi
    end
 
    if aContinue ~= true then
-      if SkuCore.QueryRunning == true then
+      if SkuCore.AuctionScan.state ~= "idle" then
          SkuCore:AuctionHouseResetQuery()
       end
 
       QueryResultsDB = {}
 
+      -- Zustand der inkrementellen Ergebnis-Darstellung zurücksetzen.
+      SkuCore.QueryResultsPartialReady = nil
+      SkuCore.QueryResultsHost = nil
+      SkuCore.QueryResultsByName = nil
+      SkuCore.QueryResultsParent = nil
+
       SkuCore.QueryCurrentType = aType
       SkuCore.QueryCurrentPage = 0
+      -- Seitenzahl-Obergrenze bei jeder FRISCHEN Query zurücksetzen, damit sie
+      -- aus dem neuen tCount neu berechnet wird. Sonst blieb ein alter Wert
+      -- stehen (z.B. 17) und ein leerer Kauf-Requery "paginierte" sinnlos durch
+      -- lauter leere Seiten.
+      SkuCore.QueryMaxPage = nil
       SkuCore.QueryData = {
          [tQAIindex.text] = aFilterText, 
          [tQAIindex.minLevel] = aFilterMinLevel, 
@@ -2371,21 +3588,34 @@ function SkuCore:AuctionHouseStartQuery(aContinue, aType, aFilterText, aFilterMi
          [tQAIindex.filterData] = aFilterFilterData,
       }
       SkuCore.QueryCallback = aCallback
+      SkuCore.QuerySinglePage = aSinglePage
    end
 
    dprint(" QueryAuctionItems", SkuCore.QueryData[tQAIindex.text])
-   if SkuErrorLog and SkuErrorLog.Log then
-      pcall(function()
-         local cq, cqAll = CanSendAuctionQuery()
-         SkuErrorLog:Log("auction.scan", "QueryAuctionItems call", {
-            getAll = SkuCore.QueryData[tQAIindex.getAll],
-            page = SkuCore.QueryData[tQAIindex.page],
-            text = tostring(SkuCore.QueryData[tQAIindex.text]),
-            canQuery = cq,
-            canQueryAll = cqAll,
-         })
-      end)
+   -- Server-seitig nach Stückpreis sortieren, damit die billigsten
+   -- Auktionen auf Seite 0 stehen und spätere (teurere) Seiten beim
+   -- inkrementellen Nachladen sauber HINTEN anschließen (append-only,
+   -- ohne den Cursor des Nutzers zu verschieben). Nur für normale
+   -- paginierte Suchen, nicht für den getAll-Komplettscan. pcall-
+   -- geschützt, falls der Client die Spalte "unitprice" nicht kennt.
+   --
+   -- Live-Liste serverseitig nach Stückpreis aufsteigend sortieren — für Browse
+   -- UND Kauf (alles außer dem getAll-Komplettscan). Dadurch liegt der günstigste
+   -- Treffer auf Seite 0: ein Kauf findet die gewählte Auktion sofort bzw. erkennt
+   -- ein vergriffenes Angebot in EINER Seite (statt alle Seiten zu durchlaufen).
+   --
+   -- Früher wurde beim Kauf NICHT sortiert — aus Sorge, SortAuctionSetSort
+   -- entkoppele den Anzeige-Index (GetAuctionItemInfo) vom Server-Index
+   -- (PlaceAuctionBid). Das hat sich als unbegründet erwiesen: SortAuctionSetSort
+   -- VOR der QueryAuctionItems sortiert die Server-Antwort selbst, beide Indizes
+   -- zeigen also auf dieselbe (eine) Liste — keine Entkopplung möglich. In-Game
+   -- bestätigt (mehrere Käufe inkl. Strategiekauf: Gebot traf stets die richtige
+   -- Auktion, ERR_AUCTION_BID_PLACED). Die Entkopplung entsteht nur beim
+   -- nachträglichen Client-Re-Sort (SortAuctionItems), den wir nicht nutzen.
+   if SkuCore.QueryData[tQAIindex.getAll] ~= true then
+      pcall(SortAuctionSetSort, "list", "unitprice", false)
    end
+
    -- pcall um QueryAuctionItems: einzelne Seitenanfragen können bei
    -- Server-Hängern oder ungültigen Parametern werfen. Im Fehlerfall
    -- soll der gesamte Scan-Status sauber zurückgesetzt werden, statt
@@ -2403,106 +3633,245 @@ function SkuCore:AuctionHouseStartQuery(aContinue, aType, aFilterText, aFilterMi
       SkuCore.QueryData[tQAIindex.filterData]
    )
    if not tQOk then
-      if SkuErrorLog and SkuErrorLog.Log then
-         pcall(function()
-            SkuErrorLog:Log("auction.scan", "QueryAuctionItems threw", {
-               err = tostring(tQErr or ""),
-               getAll = SkuCore.QueryData[tQAIindex.getAll],
-               page = SkuCore.QueryData[tQAIindex.page],
-            })
-         end)
-      end
+      dprint("auction.scan", "QueryAuctionItems threw", {
+         err = tostring(tQErr or ""),
+         getAll = SkuCore.QueryData[tQAIindex.getAll],
+         page = SkuCore.QueryData[tQAIindex.page],
+      })
       pcall(function() SkuCore:AuctionHouseResetQuery(true) end)
       return false
    end
 
-   SkuCore.QueryRunning = true
+   -- Genau EINE vollständige Antwort pro abgesetzter Seiten-Query einlesen.
+   -- AUCTION_ITEM_LIST_UPDATE feuert pro Server-Antwort MEHRFACH (Streaming).
+   -- Ohne diese Sperre wurde dieselbe Seite doppelt eingelesen (doppelte
+   -- Einträge / inflationierte Stückzahlen) und teils die Folgeseite
+   -- übersprungen. "waiting" sperrt das; der LIST-/BUY-Handler wechselt nach
+   -- erfolgreichem Einlesen auf "paging", die nächste Seiten-Query kehrt
+   -- nach "waiting" zurück.
+   local tMode = (SkuCore.QueryData[tQAIindex.getAll] == true) and "getAll"
+      or (SkuCore.QueryBuyData ~= nil) and "buy" or "browse"
+   SkuCore:AuctionScanSetState("waiting", tMode)
    return true
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
-function SkuCore:AUCTION_OWNED_LIST_UPDATE(aEventName)
-   dprint("AUCTION_OWNED_LIST_UPDATE", aEventName)
-   local tBatch, tCount = GetNumAuctionItems("owner")
-   dprint(" tBatch, tCount", tBatch, tCount)
-
-   OwnDB= {}
-
-   local _, tCount = GetNumAuctionItems("owner");
+-- Eigene/gebotene Auktionsliste einlesen (aSource "owner" bzw. "bidder"). Beide
+-- Listen werden identisch verarbeitet — früher zwei Wort-für-Wort gleiche Handler.
+-- Liefert die neu gefüllte Tabelle zurück (Aufrufer weist sie OwnDB/BidDB zu).
+local function ScanSideList(aSource)
+   local db = {}
+   local _, tCount = GetNumAuctionItems(aSource)
    for x = 1, tCount do
-      if OwnDB[x] == nil then
-         OwnDB[x] = {GetAuctionItemInfo("owner", x)}
-         OwnDB[x][21] = GetAuctionItemLink("owner", x)
+      db[x] = {GetAuctionItemInfo(aSource, x)}
+      db[x][21] = GetAuctionItemLink(aSource, x)
+   end
+   -- Zweiter Durchlauf: Zeilen ohne Namen einmal nachladen (selten — wenn der
+   -- Server die Info beim ersten Zugriff noch nicht parat hatte).
+   for x = 1, tCount do
+      if (db[x][1] or "") == "" then
+         dprint(x, "empty")
+         db[x] = {GetAuctionItemInfo(aSource, x)}
+         db[x][21] = GetAuctionItemLink(aSource, x)
       end
    end
+   return db
+end
 
-   if tCount > 0 then
-      for x = 1, tCount do
-         OwnDB[x] = OwnDB[x] or {}
-         if (OwnDB[x][1] or "") == "" then
-            dprint(x, "empty")
-            OwnDB[x] = {GetAuctionItemInfo("owner", x)}
-            OwnDB[x][21] = GetAuctionItemLink("owner", x)
-         end
-      end   
-   end
-
+function SkuCore:AUCTION_OWNED_LIST_UPDATE(aEventName)
+   dprint("AUCTION_OWNED_LIST_UPDATE", aEventName)
+   OwnDB = ScanSideList("owner")
    dprint("owned Scan completed")
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AUCTION_BIDDER_LIST_UPDATE(aEventName)
    dprint("AUCTION_BIDDER_LIST_UPDATE", aEventName)
-   local tBatch, tCount = GetNumAuctionItems("bidder")
-   dprint(" tBatch, tCount", tBatch, tCount)
-
-   BidDB= {}
-
-   local _, tCount = GetNumAuctionItems("bidder");
-   for x = 1, tCount do
-      if BidDB[x] == nil then
-         BidDB[x] = {GetAuctionItemInfo("bidder", x)}
-         BidDB[x][21] = GetAuctionItemLink("bidder", x)
-      end
-   end
-
-   if tCount > 0 then
-      for x = 1, tCount do
-         BidDB[x] = BidDB[x] or {}
-         if (BidDB[x][1] or "") == "" then
-            dprint(x, "empty")
-            BidDB[x] = {GetAuctionItemInfo("bidder", x)}
-            BidDB[x][21] = GetAuctionItemLink("bidder", x)
-         end
-      end   
-   end
-
+   BidDB = ScanSideList("bidder")
    dprint("bidder Scan completed")
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AUCTION_ITEM_LIST_UPDATE(aEventName)
-   -- Diagnose: Event-Eintritt loggen, unabhängig vom Query-Status,
-   -- damit wir sehen, ob das Event überhaupt feuert.
-   if SkuErrorLog and SkuErrorLog.Log then
-      pcall(function()
-         SkuErrorLog:Log("auction.event", "AUCTION_ITEM_LIST_UPDATE fired", {
-            queryRunning = SkuCore.QueryRunning,
-            queryCurrentType = SkuCore.QueryCurrentType,
-            queryBuyData = SkuCore.QueryBuyData ~= nil,
-            getAll = SkuCore.QueryData and SkuCore.QueryData[tQAIindex.getAll],
-         })
-      end)
+   -- Während der gestückelte getAll-Ingest läuft, treibt ihn der OnUpdate-Ticker
+   -- frame-weise; die weiter streamenden LIST_UPDATE-Events brauchen wir dann
+   -- nicht. Hier SOFORT raus — sonst flutet ein einziger Komplettscan (Tausende
+   -- Streaming-Events) mit je einer "fired"/"_LIST entry"-Diagnose den recent-
+   -- Ringpuffer und verdrängt alles andere.
+   if SkuCore.FullScanIngest and SkuCore.FullScanIngest.active then
+      return
    end
-   if SkuCore.QueryRunning == true and SkuCore.QueryCurrentType == "AUCTION_ITEM_LIST_UPDATE" then
+   if SkuCore.AuctionScan.state ~= "idle" and SkuCore.QueryCurrentType == "AUCTION_ITEM_LIST_UPDATE" then
       dprint("AUCTION_ITEM_LIST_UPDATE", SkuCore.QueryBuyData)
 
-      if SkuCore.QueryBuyData == nil then
-         SkuCore:AUCTION_ITEM_LIST_UPDATE_LIST()
-      else
+      if SkuCore.AuctionScan.mode == "buy" then
          SkuCore:AUCTION_ITEM_LIST_UPDATE_BUY()
+      else
+         SkuCore:AUCTION_ITEM_LIST_UPDATE_LIST()
       end
    end
+end
+
+---------------------------------------------------------------------------------------------------------------------------------------
+-- Gestückelter getAll-Ingest (WowVision-Vorbild). Die getAll-Antwort liefert ALLE
+-- Auktionen des Realms in EINEM Event (mehrere Tausend Zeilen); ein einziger
+-- Lese-Durchlauf fror den Client mehrere Sekunden ein. Stattdessen liest
+-- AuctionFullScanProcessChunk pro OnUpdate-Frame FULLSCAN_CHUNK Zeilen und meldet
+-- alle 25 % den Fortschritt; AuctionFullScanFinishIngest macht die Nachbereitung.
+
+-- Verbleibende Komplettscan-Sperre in Minuten (Sku-eigener 16-Minuten-Timer aus
+-- AuctionLastFullScanTime). 0 = bereit. Deterministisch — anders als das
+-- getAll-Flag von CanSendAuctionQuery, das direkt nach einem Scan unzuverlässig
+-- ist und den Menü-Eintrag fälschlich "start full scan" zeigen ließ.
+function SkuCore:AuctionFullScanCooldownRemaining()
+   local tLast = SkuOptions.db.char[MODULE_NAME].AuctionLastFullScanTime or 0
+   local tRemain = 16 - mfloor((GetServerTime() - tLast) / 60)
+   if tRemain < 0 then tRemain = 0 end
+   return tRemain
+end
+
+function SkuCore:AuctionFullScanBeginIngest(aBatch, aCount)
+   local tUpper = math.max(aBatch or 0, aCount or 0)
+   -- Verfrühte/leere getAll-Antwort: tUpper == 0 heißt, der Server hat noch
+   -- nicht wirklich geliefert (das Event feuert teils, bevor die Antwort da
+   -- ist). NICHT als abgeschlossenen Scan mit 0 Auktionen verarbeiten — sonst
+   -- gäbe es einen Phantom-Abschluss ("0 Auktionen", leere History serialisiert).
+   -- Im "waiting"-Zustand bleiben und auf die echte Antwort warten; einen echt
+   -- leeren Realm beendet der getAll-Watchdog (600 s).
+   if tUpper == 0 then
+      return
+   end
+   -- Vor dem Einlesen zurücksetzen, damit keine Reste alter Scans durchgehen.
+   FullScanResultsDB = {}
+   SkuCore.FullScanIngest = {
+      active     = true,
+      total      = tUpper,
+      processed  = 0,
+      dbn        = 0,
+      nextPct    = 25,
+      reachedEnd = false,
+      -- Hot-Path-Locals einmal cachen (wie der frühere Einzeldurchlauf).
+      getInfo       = _G.GetAuctionItemInfo,
+      getLink       = _G.GetAuctionItemLink,
+      itemData      = SkuDB.itemDataTBC,
+      reqLevelKey   = SkuDB.WotLK.itemKeys.requiredLevel,
+      itemLookup    = SkuDB.itemLookup[Sku.Loc],
+      fallbackLevel = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin,
+   }
+   -- Während der Ingest läuft, ist der Scan nicht mehr "waiting" (sonst liefe die
+   -- 10-s-Warteansage weiter); "paging" markiert "Antwort da, wird verarbeitet".
+   SkuCore:AuctionScanSetState("paging", "getAll")
+   -- Start-Ansage: wie viele Auktionen jetzt verarbeitet werden.
+   pcall(function()
+      SkuOptions.Voice:OutputStringBTtts(
+         (aCount or tUpper).." "..L["Auktionen"], false, true, 0.2, nil, nil, nil, 2)
+   end)
+end
+
+function SkuCore:AuctionFullScanProcessChunk()
+   local fs = SkuCore.FullScanIngest
+   if not fs or not fs.active then return end
+   local tEnd = math.min(fs.processed + FULLSCAN_CHUNK, fs.total)
+   local tDB = FullScanResultsDB
+   local i = fs.processed
+   while i < tEnd do
+      i = i + 1
+      local tInfo = { fs.getInfo("list", i) }
+      -- Ende der Server-Liste: weder Name noch Item-ID → fertig (wie der
+      -- frühere break im Einzeldurchlauf).
+      if (not tInfo[1] or tInfo[1] == "") and not tInfo[17] then
+         fs.reachedEnd = true
+         break
+      end
+      tInfo[21] = fs.getLink("list", i)
+      local tID = tInfo[17]
+      -- Required-level normalisieren (fehlt oder absurd)
+      if tInfo[6] == nil or tInfo[6] > 10000 then
+         local row = tID and fs.itemData[tID]
+         if row then tInfo[6] = row[fs.reqLevelKey] end
+         if tInfo[6] == nil then tInfo[6] = fs.fallbackLevel end
+      end
+      -- Name aus DB nachlegen, wenn vom Server leer
+      if tInfo[1] == "" and tID and fs.itemLookup[tID] then
+         tInfo[1] = fs.itemLookup[tID]
+      end
+      fs.dbn = fs.dbn + 1
+      tDB[fs.dbn] = tInfo
+   end
+   fs.processed = i
+
+   -- 25-%-Ansagen (nur im normalen Durchlauf; beim vorzeitigen Listenende
+   -- übernimmt die Abschlussansage in FinishIngest).
+   if not fs.reachedEnd and fs.total > 0 then
+      local tPct = math.floor(fs.processed * 100 / fs.total)
+      while tPct >= fs.nextPct and fs.nextPct <= 100 do
+         local tSay = fs.nextPct
+         pcall(function()
+            SkuOptions.Voice:OutputStringBTtts(tSay..L[" Prozent"], false, true, 0.2, nil, nil, nil, 2)
+         end)
+         fs.nextPct = fs.nextPct + 25
+      end
+   end
+
+   if fs.reachedEnd or fs.processed >= fs.total then
+      SkuCore:AuctionFullScanFinishIngest()
+   end
+end
+
+function SkuCore:AuctionFullScanFinishIngest()
+   -- Erst den Treiber stoppen, dann nachbereiten.
+   SkuCore.FullScanIngest = nil
+   dprint("auction.scan", "getAll ingest done", {
+      rows = #FullScanResultsDB,
+      firstName = FullScanResultsDB[1] and FullScanResultsDB[1][1] or "(none)",
+      firstId = FullScanResultsDB[1] and FullScanResultsDB[1][17] or "(none)",
+   })
+   FullScanResultsDBHistory = {}
+   -- PriceData einmal aus dem Scan berechnen und an beide History-Tabellen
+   -- weiterreichen (statt zweimal dieselbe Berechnung).
+   local tPrecomputedPriceData = SkuCore:AuctionBuildPriceData(FullScanResultsDB)
+   SkuCore:AuctionUpdateAuctionDBHistory(FullScanResultsDB, FullScanResultsDBHistory, tPrecomputedPriceData)
+   SkuCore:AuctionUpdateAuctionDBHistory(FullScanResultsDB, AuctionDBHistory, tPrecomputedPriceData)
+   SkuCore.QuerySerializeRunning = true
+   SkuTableToString(AuctionDBHistory, function(aString)
+      SkuCore.QuerySerializeRunning = false
+      SkuOptions.db.factionrealm[MODULE_NAME].AuctionDBHistory = aString
+      C_Timer.After(1, function()
+         for q, w in pairs(FullScanResultsDB) do
+            if w[1] ~= "" and w[4] == -1 then
+               w[4] = C_Item.GetItemQualityByID(w[17])
+            end
+         end
+         C_Timer.After(1, function()
+            for q, w in pairs(FullScanResultsDB) do
+               if w[1] ~= "" and w[4] == -1 then
+                  w[4] = C_Item.GetItemQualityByID(w[17])
+               end
+            end
+            dprint("full query completed", SkuCore.QueryCallback)
+            -- Abschlussansage statt der früheren Abschluss-Pieptöne.
+            pcall(function()
+               SkuOptions.Voice:OutputStringBTtts(
+                  L["Full scan completed"]..", "..#FullScanResultsDB.." "..L["Auktionen"],
+                  true, true, 0.2, nil, nil, nil, 2)
+            end)
+            -- Falls der Nutzer auf dem "start full scan"-Eintrag steht, dessen
+            -- Anzeige jetzt auf den Cooldown aktualisieren (sonst bliebe der Name
+            -- von VOR dem Scan stehen — "start full scan" — bis man weg- und
+            -- wieder hinnavigiert). Erst jetzt (Serialisieren fertig, alles ruhig).
+            local tItem = SkuCore.AuctionFullScanMenuItem
+            if tItem and SkuOptions.currentMenuPosition == tItem then
+               if tItem.OnEnter then pcall(function() tItem:OnEnter() end) end
+               if SkuOptions.VocalizeCurrentMenuName then
+                  pcall(function() SkuOptions:VocalizeCurrentMenuName() end)
+               end
+            end
+         end)
+      end)
+   end)
+
+   if SkuCore.QueryCallback then SkuCore.QueryCallback() end
+   SkuCore:AuctionScanFinish("getAll complete", true)
 end
 
 ---------------------------------------------------------------------------------------------------------------------------------------
@@ -2510,126 +3879,53 @@ function SkuCore:AUCTION_ITEM_LIST_UPDATE_LIST()
    local tBatch, tCount = GetNumAuctionItems("list")
    dprint(" tBatch, tCount", tBatch, tCount, SkuCore.QueryData[tQAIindex.getAll])
 
-   -- Diagnose: log every event entry so we can see in SkuErrorLog
-   -- whether the server actually delivered data.
-   if SkuErrorLog and SkuErrorLog.Log then
-      pcall(function()
-         SkuErrorLog:Log("auction.scan", "AUCTION_ITEM_LIST_UPDATE_LIST entry", {
-            tBatch = tBatch,
-            tCount = tCount,
-            getAll = SkuCore.QueryData and SkuCore.QueryData[tQAIindex.getAll],
-            queryRunning = SkuCore.QueryRunning,
-            queryCurrentPage = SkuCore.QueryCurrentPage,
-            fsdbLenBefore = #FullScanResultsDB,
-         })
-      end)
-   end
-
    if SkuCore.QueryCurrentPage ~= nil then
       if SkuCore.QueryData[tQAIindex.getAll] == true then
-         -- WICHTIG: vor dem Loop FullScanResultsDB zurücksetzen, damit
-         -- nicht alte Einträge aus früheren (kaputten) Scans persistieren
-         -- und die Liste fälschlich als "befüllt" durchgeht.
-         FullScanResultsDB = {}
-         -- Hot-Path-Optimierungen:
-         --   * lokale Variablen statt globale (LuaJIT-Hot-Loop-Style)
-         --   * Index-Counter statt #FullScanResultsDB pro Iteration
-         --   * tInfo direkt referenzieren statt FullScanResultsDB[n]
-         --     mehrfach zu indexen
-         local tUpper = math.max(tBatch or 0, tCount or 0)
-         local tGetInfo = _G.GetAuctionItemInfo
-         local tGetLink = _G.GetAuctionItemLink
-         local tItemData = SkuDB.itemDataTBC
-         local tReqLevelKey = SkuDB.WotLK.itemKeys.requiredLevel
-         local tItemLookup = SkuDB.itemLookup[Sku.Loc]
-         local tFallbackLevel = SkuOptions.db.char[MODULE_NAME].AuctionCurrentFilter.LevelMin
-         local tDB = FullScanResultsDB
-         local tDBn = 0
-         for x = 1, tUpper do
-            local tInfo = { tGetInfo("list", x) }
-            -- Stop sobald die Server-seitige Liste keine weiteren
-            -- Einträge mehr ausliefert (häufig nach tBatch).
-            if not tInfo[1] or tInfo[1] == "" then
-               if not tInfo[17] then
-                  break
-               end
-            end
-            tInfo[21] = tGetLink("list", x)
-            local tID = tInfo[17]
-            -- Required-level normalisieren (fehlt oder absurd)
-            if tInfo[6] == nil or tInfo[6] > 10000 then
-               local row = tID and tItemData[tID]
-               if row then
-                  tInfo[6] = row[tReqLevelKey]
-               end
-               if tInfo[6] == nil then
-                  tInfo[6] = tFallbackLevel
-               end
-            end
-            -- Name aus DB nachlegen, wenn vom Server leer
-            if tInfo[1] == "" and tID and tItemLookup[tID] then
-               tInfo[1] = tItemLookup[tID]
-            end
-            tDBn = tDBn + 1
-            tDB[tDBn] = tInfo
+         -- Schon am gestückelten Einlesen? Folge-/Spuk-Events während des
+         -- Ingests ignorieren — er läuft frame-getrieben über den OnUpdate-Ticker
+         -- weiter (siehe AuctionFullScanProcessChunk).
+         if SkuCore.FullScanIngest and SkuCore.FullScanIngest.active then
+            return
          end
-         -- Diagnose: log how many items the scan actually captured.
-         if SkuErrorLog and SkuErrorLog.Log then
-            pcall(function()
-               SkuErrorLog:Log("auction.scan", "after loop", {
-                  fsdbLen = #FullScanResultsDB,
-                  firstName = FullScanResultsDB[1] and FullScanResultsDB[1][1] or "(none)",
-                  firstId = FullScanResultsDB[1] and FullScanResultsDB[1][17] or "(none)",
-               })
-            end)
-         end
-         FullScanResultsDBHistory = {}
-         -- PriceData einmal aus dem Scan berechnen und an beide
-         -- History-Tabellen weiterreichen (statt zweimal die gleiche
-         -- Berechnung). Spart bei großen Scans deutlich.
-         local tPrecomputedPriceData = SkuCore:AuctionBuildPriceData(FullScanResultsDB)
-         SkuCore:AuctionUpdateAuctionDBHistory(FullScanResultsDB, FullScanResultsDBHistory, tPrecomputedPriceData)
-         SkuCore:AuctionUpdateAuctionDBHistory(FullScanResultsDB, AuctionDBHistory, tPrecomputedPriceData)
-         SkuCore.QuerySerializeRunning = true
-         SkuTableToString(AuctionDBHistory, function(aString)
-            SkuCore.QuerySerializeRunning = false
-            SkuOptions.db.factionrealm[MODULE_NAME].AuctionDBHistory = aString
-            SkuOptions.Voice:OutputStringBTtts("sound-notification24", false, true)--24
-            C_Timer.After(1, function()
-               for q, w in pairs(FullScanResultsDB) do
-                  if w[1] ~= "" and w[4] == -1 then
-                     w[4] = C_Item.GetItemQualityByID(w[17])
-                  end
-               end
-               SkuOptions.Voice:OutputStringBTtts("sound-notification24", false, true)--24
-               C_Timer.After(1, function()
-                  for q, w in pairs(FullScanResultsDB) do
-                     if w[1] ~= "" and w[4] == -1 then
-                        w[4] = C_Item.GetItemQualityByID(w[17])
-                     end
-                  end
-                  dprint("full query completed", SkuCore.QueryCallback)
-                  SkuOptions.Voice:OutputStringBTtts("sound-notification16", false, true)--24
-               end)
-            end)
-         end)
-
-         SkuCore.QueryCallback()
-         SkuCore:AuctionHouseResetQuery(true)
+         -- getAll-Antwort NICHT in einem Durchlauf einlesen (fror den Client
+         -- ein), sondern gestückelt über den Ticker — mit 25-%-Ansagen. Das
+         -- Nachbereiten (PriceData, History, Serialisieren, Abschlussansage,
+         -- Callback, Scan-Ende) macht AuctionFullScanFinishIngest.
+         SkuCore:AuctionFullScanBeginIngest(tBatch, tCount)
       else
+         -- Doppelte/Spuk-Events ignorieren: pro abgesetzter Seiten-Query nur
+         -- die erste VOLLSTÄNDIGE Antwort verarbeiten. AUCTION_ITEM_LIST_UPDATE
+         -- feuert pro Antwort mehrfach; ohne diese Sperre wurde dieselbe Seite
+         -- doppelt eingelesen und teils die Folgeseite übersprungen.
+         if SkuCore.AuctionScan.state ~= "waiting" then
+            return
+         end
          if SkuCore.QueryMaxPage == nil then
             SkuCore.QueryMaxPage = math.floor(tCount / 50)
             if tCount - ((SkuCore.QueryMaxPage + 1) * 50) > 0 then
                SkuCore.QueryMaxPage = SkuCore.QueryMaxPage + 1
             end
-            SkuOptions.Voice:OutputStringBTtts(tCount, false, true, 0.2, nil, nil, nil, 2)
+            -- Trefferzahl ansagen — aber NICHT bei singlePage (Strategiekauf):
+            -- der liest die Liste selbst aus und sagt seinen eigenen Fortschritt
+            -- an; die rohe Trefferzahl wäre dort nur zusätzliches Geplapper.
+            if not SkuCore.QuerySinglePage then
+               SkuOptions.Voice:OutputStringBTtts(tCount, false, true, 0.2, nil, nil, nil, 2)
+            end
          end
 
          -- single-pass: validate and save in one loop (halves API calls per page)
          local tPageData = {}
          for x = 1, tBatch do
             local tEntry = {GetAuctionItemInfo("list", x)}
-            if tEntry[14] == nil then
+            -- Anniversary-Quirk: der Owner (Feld 14) kommt oft DAUERHAFT als
+            -- nil zurück (Privacy-Backport). Der frühere Abbruch auf nil-Owner
+            -- ließ die Seite immer wieder neu anfordern → jede Seite kostete
+            -- viele Events, und große Treffermengen (mehrere tausend) liefen
+            -- ins Timeout, bevor spätere Seiten geladen waren. Wir warten jetzt
+            -- nur noch auf den NAMEN (Feld 1) als "Zeile fertig gestreamt"-
+            -- Signal; ein fehlender Owner ist für die Anzeige egal (der Kauf
+            -- re-queryt die Auktion ohnehin frisch).
+            if tEntry[1] == nil or tEntry[1] == "" then
                dprint("incomplete page data")
                return
             end
@@ -2640,20 +3936,71 @@ function SkuCore:AUCTION_ITEM_LIST_UPDATE_LIST()
          for x = 1, #tPageData do
             QueryResultsDB[#QueryResultsDB + 1] = tPageData[x]
          end
+         -- Seite vollständig eingelesen → weitere Events DERSELBEN Antwort
+         -- ignorieren, bis die nächste Seiten-Query abgesetzt wurde.
+         SkuCore:AuctionScanSetState("paging")
+
+         -- Inkrementelle Darstellung: erste vollständige Seite SOFORT
+         -- zeigen, weitere Seiten still anhängen (append-only), damit der
+         -- Cursor des Nutzers nicht springt. Greift nur für die echten
+         -- Browse-Pfade, die QueryResultsHost gesetzt haben (Suche / Alle /
+         -- Einzel-Item). Andere LIST-Queries behalten das alte Verhalten
+         -- über das End-Callback weiter unten.
+         if SkuCore.QueryResultsHost then
+            if SkuCore.QueryResultsPartialReady ~= true then
+               SkuCore.QueryResultsPartialReady = true
+               SkuCore.QueryResultsHost.children = {}
+               SkuCore:AuctionHouseResultsMenuBuilder(SkuCore.QueryResultsHost)
+               -- Cursor von "Warten" in das erste Ergebnis ziehen.
+               if SkuOptions.currentMenuPosition and SkuOptions.currentMenuPosition.name == L["Warten"] then
+                  local tHost = SkuCore.QueryResultsHost
+                  if tHost.children and tHost.children[1] then
+                     SkuOptions.currentMenuPosition = tHost.children[1]
+                     pcall(function() SkuOptions:VocalizeCurrentMenuName() end)
+                  end
+               end
+            else
+               SkuCore:AuctionResultsAppend()
+            end
+         end
 
          dprint(" SkuCore.QueryCurrentPage", SkuCore.QueryCurrentPage)
          dprint(" SkuCore.QueryMaxPage", SkuCore.QueryMaxPage)
-         if SkuCore.QueryCurrentPage < SkuCore.QueryMaxPage then
+         -- Letzte Seite per Batch-Größe erkennen (Auctionator-Weg): eine volle
+         -- Seite (tBatch == 50) heißt, es kann weitere geben; eine kürzere oder
+         -- leere Seite ist die letzte. Robuster als die tCount/50-Arithmetik
+         -- (die bei exakten Vielfachen eine leere Extraseite anfragte und auf
+         -- ungenaue tCount-Werte hereinfiel). QueryMaxPage bleibt nur Diagnose.
+         -- singlePage (Strategiekauf): NICHT weiterblättern — eine Seite genügt.
+         if (tBatch or 0) >= 50 and not SkuCore.QuerySinglePage then
             SkuCore.QueryCurrentPage = SkuCore.QueryCurrentPage + 1
             SkuCore.QueryData[tQAIindex.page] = SkuCore.QueryCurrentPage
             dprint("continue with next page")
          else
             dprint("query completed", SkuCore.QueryCallback)
-            if SkuOptions.currentMenuPosition.name == L["Warten"] then
-               SkuOptions.Voice:OutputStringBTtts("sound-notification16", false, true)--24
+            if SkuCore.QueryResultsHost then
+               -- Bereits inkrementell dargestellt: nur Abschluss-Ton, KEIN
+               -- erneuter Komplett-Aufbau (würde den Cursor zurückwerfen).
+               -- Abschluss-Ton NUR, wenn der Nutzer diese Ergebnisliste auch
+               -- gerade ansieht (Cursor im Teilbaum des Hosts: "Warten"-Platz-
+               -- halter oder eine Ergebniszeile). Beim bloßen Überfahren eines
+               -- Item-Eintrags läuft der Scan als Prefetch im Hintergrund — dann
+               -- steht der Cursor auf einem Geschwister-Item und der Ton wäre nur
+               -- verwirrend ("Scan fertig", obwohl man gar nicht in einer
+               -- Ergebnisliste navigiert).
+               if SkuCore:AuctionCursorInResults(SkuCore.QueryResultsHost) then
+                  SkuOptions.Voice:OutputStringBTtts("sound-notification16", false, true)--24
+               end
+               SkuCore:AuctionScanFinish("browse complete")
+            else
+               if SkuOptions.currentMenuPosition and SkuOptions.currentMenuPosition.name == L["Warten"] then
+                  SkuOptions.Voice:OutputStringBTtts("sound-notification16", false, true)--24
+               end
+               -- Nil-Schutz wie an den anderen Aufrufstellen: bei einer Browse-
+               -- Abfrage ohne Host kann QueryCallback fehlen.
+               if SkuCore.QueryCallback then SkuCore.QueryCallback() end
+               SkuCore:AuctionScanFinish("browse complete (no host)")
             end
-            SkuCore.QueryCallback()
-            SkuCore:AuctionHouseResetQuery()
          end
       end
    end
@@ -2662,41 +4009,47 @@ end
 ---------------------------------------------------------------------------------------------------------------------------------------
 function SkuCore:AUCTION_ITEM_LIST_UPDATE_BUY()
    dprint("AUCTION_ITEM_LIST_UPDATE_BUY")
+   -- Doppelte/Spuk-Events ignorieren: pro abgesetzter Kauf-Query nur die erste
+   -- VOLLSTÄNDIGE Antwort verarbeiten (wie in der Browse-Liste via
+   -- "waiting"). Verhindert doppelte Gebote / übersprungene Seiten.
+   if SkuCore.AuctionScan.state ~= "waiting" then
+      return
+   end
    local tBatch, tCount = GetNumAuctionItems("list")
    dprint(" tBatch, tCount", tBatch, tCount)
 
+   -- Verfrühte/leere Antwort abfangen: AUCTION_ITEM_LIST_UPDATE feuert teils
+   -- BEVOR die Server-Antwort eintrifft (oder wenn die Liste gerade geleert
+   -- wurde) → tBatch=0. Das NICHT als "kein Treffer" werten — sonst gibt der
+   -- (Wieder-)Kauf sofort auf und findet die noch lebende Auktion nie (genau
+   -- das "kein zweiter Prompt"-Verhalten). Auf die echte Antwort warten;
+   -- nach vielen leeren Events zur Sicherheit abbrechen.
+   if not tBatch or tBatch == 0 then
+      SkuCore.QueryBuyEmptyWaits = (SkuCore.QueryBuyEmptyWaits or 0) + 1
+      if SkuCore.QueryBuyEmptyWaits >= 10 then
+         SkuCore.QueryBuyEmptyWaits = 0
+         SkuOptions.Voice:OutputStringBTtts(
+            L["Auktion nicht mehr an dieser Stelle, Kauf abgebrochen"],
+            true, true, 0.1, nil, nil, nil, 1)
+         _ABBuyGiveUp()
+      end
+      return
+   end
+   SkuCore.QueryBuyEmptyWaits = 0
+
    -- Diagnose: Eintritt + gesuchte Felder
-   if SkuErrorLog and SkuErrorLog.Log then
-      pcall(function()
-         local bd = SkuCore.QueryBuyData
-         SkuErrorLog:Log("auction.buy", "_BUY entry", {
-            tBatch = tBatch,
-            tCount = tCount,
-            queryCurrentPage = SkuCore.QueryCurrentPage,
-            queryMaxPage = SkuCore.QueryMaxPage,
-            buyDataItemId = bd and bd[17],
-            buyDataName = bd and bd[1],
-            buyDataCount = bd and bd[3],
-            buyDataBuyout = bd and bd[10],
-            buyDataMinBid = bd and bd[8],
-         })
-      end)
-   end
-   -- Snapshot: erstes paar zurückgegebene Auktionen (zum Abgleich)
-   if SkuErrorLog and SkuErrorLog.Log and tBatch and tBatch > 0 then
-      pcall(function()
-         local samples = ""
-         for s = 1, math.min(3, tBatch) do
-            local r = {GetAuctionItemInfo("list", s)}
-            samples = samples .. "[" .. s .. ": id=" .. tostring(r[17])
-                     .. " count=" .. tostring(r[3])
-                     .. " buyout=" .. tostring(r[10])
-                     .. " bid=" .. tostring(r[8])
-                     .. " owner=" .. tostring(r[14] or "?") .. "] "
-         end
-         SkuErrorLog:Log("auction.buy", "list samples", { samples = samples })
-      end)
-   end
+   local bd = SkuCore.QueryBuyData
+   dprint("auction.buy", "_BUY entry", {
+      tBatch = tBatch,
+      tCount = tCount,
+      queryCurrentPage = SkuCore.QueryCurrentPage,
+      queryMaxPage = SkuCore.QueryMaxPage,
+      buyDataItemId = bd and bd[17],
+      buyDataName = bd and bd[1],
+      buyDataCount = bd and bd[3],
+      buyDataBuyout = bd and bd[10],
+      buyDataMinBid = bd and bd[8],
+   })
 
    if SkuCore.QueryMaxPage == nil then
       SkuCore.QueryMaxPage = math.floor(tCount / 50)
@@ -2712,21 +4065,34 @@ function SkuCore:AUCTION_ITEM_LIST_UPDATE_BUY()
    -- Popup, kein Kauf. Wir lassen die Schleife trotz nil-Owners
    -- durchlaufen, der eigentliche Match-Vergleich (Item-ID + Buyout +
    -- Stückzahl) klappt unabhängig vom Owner.
-   local tHadAnyData = false
+   -- Vollständigkeit: erst matchen/bieten, wenn ALLE Zeilen der Seite einen
+   -- Namen haben (Daten fertig gestreamt). Sonst ist das gesuchte Item evtl.
+   -- noch nicht geladen → kein Match → Seite übersprungen → Kauf verfehlt,
+   -- oder es wird auf einen noch instabilen Index geboten (das alte
+   -- No-Op-Problem). Owner (Feld 14) wird weiter toleriert (Anniversary-Quirk).
+   -- Seite EINMAL komplett einlesen (Item-Infos cachen) und dabei prüfen, ob alle
+   -- Zeilen einen Namen haben. Die Match-Schleife unten nutzt diese gecachten
+   -- Zeilen wieder, statt GetAuctionItemInfo pro Zeile ein zweites Mal zu rufen.
+   local tRows = {}
    for x = 1, tBatch do
-      local tResult = {GetAuctionItemInfo("list", x)}
-      if tResult[1] then tHadAnyData = true end
+      tRows[x] = {GetAuctionItemInfo("list", x)}
+      if not tRows[x][1] or tRows[x][1] == "" then
+         dprint("buy: incomplete page data, waiting")
+         return
+      end
    end
-   if not tHadAnyData then
-      dprint("no auction data in batch, return")
-      return
-   end
+   -- Seite vollständig → genau EINMAL verarbeiten (weitere Events derselben
+   -- Antwort ignorieren, bis die nächste Kauf-Query abgesetzt wurde).
+   SkuCore:AuctionScanSetState("paging")
 
-   local tMatchAttempts = {}
+   -- Bei wiederholten Fehlschlägen (No-Op) NICHT dieselbe Auktion erneut
+   -- versuchen: failCount = bisherige Fehlschläge → so viele passende
+   -- (gleichwertige) Auktionen überspringen und die nächste der Gruppe nehmen.
+   local tSkip = (SkuCore.AuctionBuy and SkuCore.AuctionBuy.failCount) or 0
+   local tMatchSeen = 0
    for x = 1, tBatch do
-      --check if same item
-      local tCurrentResult = {GetAuctionItemInfo("list", x)}
-      tCurrentResult[21] = GetAuctionItemLink("list", x)
+      --check if same item (gecachte Zeile wiederverwenden; Link erst beim Treffer)
+      local tCurrentResult = tRows[x]
       local tFound = true
       local tMismatchField
       -- Lockerere Match-Kriterien für Buyout-Käufe (QueryBuyType==2):
@@ -2736,9 +4102,9 @@ function SkuCore:AUCTION_ITEM_LIST_UPDATE_BUY()
       -- 17-Feld-Vergleich systematisch fehlschlagen — der Pop-Up
       -- erschien dadurch nie.
       if SkuCore.QueryBuyType == 2 then
-         local sameItem = tCurrentResult[17] == SkuCore.QueryBuyData[17]
-         local sameBuy  = tCurrentResult[10] == SkuCore.QueryBuyData[10]
-         local sameCount = tCurrentResult[3] == SkuCore.QueryBuyData[3]
+         local sameItem  = tCurrentResult[tAIDIndex["itemId"]]      == SkuCore.QueryBuyData[tAIDIndex["itemId"]]
+         local sameBuy   = tCurrentResult[tAIDIndex["buyoutPrice"]] == SkuCore.QueryBuyData[tAIDIndex["buyoutPrice"]]
+         local sameCount = tCurrentResult[tAIDIndex["count"]]       == SkuCore.QueryBuyData[tAIDIndex["count"]]
          if not sameItem then
             tFound = false; tMismatchField = "itemId(17)"
          elseif not sameBuy then
@@ -2749,44 +4115,40 @@ function SkuCore:AUCTION_ITEM_LIST_UPDATE_BUY()
       else
          -- Bid-Käufe: weiterhin strenger Vergleich, weil hier
          -- jede individuelle Auktion zählt (Bid-Höhe variiert).
+         -- Owner (Feld 14) bleibt ausgenommen (Anniversary nil-Owner-Quirk).
          for y = 1, 17 do
-            dprint("COMPARE", x, y, tCurrentResult[y], SkuCore.QueryBuyData[y])
-            if tCurrentResult[y] ~= SkuCore.QueryBuyData[y] and y ~= 14 then
+            if tCurrentResult[y] ~= SkuCore.QueryBuyData[y] and y ~= tAIDIndex["owner"] then
                tFound = false
                tMismatchField = tMismatchField or y
             end
          end
       end
-      if tCurrentResult[12] == true then
+      if tCurrentResult[tAIDIndex["highBidder"]] == true then
          tFound = false
          tMismatchField = "alreadyBid(12)"
       end
-      tMatchAttempts[#tMatchAttempts + 1] = {
-         idx = x,
-         found = tFound,
-         miss = tMismatchField,
-         resItemId = tCurrentResult[17],
-         resBuyout = tCurrentResult[10],
-         resCount = tCurrentResult[3],
-      }
-
       -- found, buy
       if tFound == true then
+         tMatchSeen = tMatchSeen + 1
+         if tMatchSeen <= tSkip then
+            -- In einem früheren Versuch bereits (erfolglos) probiert →
+            -- überspringen und die NÄCHSTE gleichwertige Auktion nehmen, statt
+            -- erneut auf dieselbe (weg-gekaufte/blockierte) zu bieten.
+            dprint("skip already-tried match idx", x, "skip", tSkip)
+         else
          dprint("bid for", SkuCore.QueryCurrentPage, x, tCurrentResult[8], tCurrentResult[9])
-         if SkuErrorLog and SkuErrorLog.Log then
-            pcall(function()
-               SkuErrorLog:Log("auction.buy", "MATCH FOUND, showing popup", {
-                  page = SkuCore.QueryCurrentPage,
-                  idx = x,
-                  itemId = tCurrentResult[17],
-                  buyout = tCurrentResult[10],
-                  count = tCurrentResult[3],
-                  type = SkuCore.QueryBuyType,
-               })
-            end)
-         end
-         SkuCore.QueryRunning = false
+         dprint("auction.buy", "MATCH FOUND, showing popup", {
+            page = SkuCore.QueryCurrentPage,
+            idx = x,
+            itemId = tCurrentResult[17],
+            buyout = tCurrentResult[10],
+            count = tCurrentResult[3],
+            type = SkuCore.QueryBuyType,
+         })
+         SkuCore:AuctionScanSetState("idle")
 
+         -- Link erst jetzt holen (nur für die getroffene Zeile gebraucht).
+         tCurrentResult[21] = GetAuctionItemLink("list", x)
          -- Gesamte Bestätigungs-Sequenz (Typ 1 = Gebot, Typ 2 = Kauf)
          -- läuft jetzt durch die zentrale State-Machine
          -- SkuCore:AuctionBuyConfirm. Sie kümmert sich um Generation-
@@ -2795,38 +4157,57 @@ function SkuCore:AUCTION_ITEM_LIST_UPDATE_BUY()
          -- neuer Match.
          SkuCore:AuctionBuyConfirm(x, tCurrentResult)
          return
+         end
       end
    end
 
-   if SkuCore.QueryCurrentPage < SkuCore.QueryMaxPage then
-      SkuCore.QueryCurrentPage = SkuCore.QueryCurrentPage + 1
-      SkuCore.QueryData[tQAIindex.page] = SkuCore.QueryCurrentPage
-      dprint("continue with next page")
+   dprint("auction.buy", "match scan done (no bid)", {
+      tSkip = tSkip, tMatchSeen = tMatchSeen, tBatch = tBatch,
+      page = SkuCore.QueryCurrentPage, maxPage = SkuCore.QueryMaxPage,
+   })
+   -- Mit Stückpreis-Sortierung der Kauf-Query (siehe AuctionHouseStartQuery)
+   -- liegt der günstigste — und damit der vom Nutzer gewählte — Treffer auf
+   -- SEITE 0. Kein Treffer dort ⇒ die Auktion ist vergriffen. Dann NICHT alle
+   -- Seiten durchlaufen, sondern sofort melden, die Auktion aus der angezeigten
+   -- Liste entfernen und (wenn möglich) auf dem geschrumpften Eintrag bleiben.
+   if SkuCore.QueryCurrentPage == 0 then
+      dprint("auction.buy", "auction gone (page0 no match)", { batchAttempts = tBatch })
+      -- Hier sind wir IMMER im Kauf-Kontext (QueryBuyData gesetzt). Auktion
+      -- vergriffen → ansagen, aus der Liste entfernen, Kaufzustand säubern. Das
+      -- Säubern von QueryBuyData verhindert auch den Geister-Prompt bei einer
+      -- späteren, anderen Suche.
+      local tRecord = SkuCore.QueryBuyData
+      SkuOptions.Voice:OutputStringBTtts(L["Auktion vergriffen"], true, true, 0.1, nil, nil, nil, 1)
+      local tPruned = false
+      pcall(function() tPruned = SkuCore:AuctionPruneListAuction(tRecord) end)
+      _ABClearBuyState()
+      if tPruned then
+         pcall(function() SkuCore:AuctionStayOnResultsEntry() end)
+      else
+         _ABAscendAndVocalize(nil)
+      end
    else
-      dprint("query completed", SkuCore.QueryCallback)
-      -- Diagnose: kein passendes Item gefunden, alle Seiten durch.
-      if SkuErrorLog and SkuErrorLog.Log then
-         pcall(function()
-            local attemptStr = ""
-            for i = 1, math.min(#tMatchAttempts, 5) do
-               local a = tMatchAttempts[i]
-               attemptStr = attemptStr .. "[" .. a.idx .. ": miss=" .. tostring(a.miss)
-                  .. " id=" .. tostring(a.resItemId) .. "] "
-            end
-            SkuErrorLog:Log("auction.buy", "no match found across pages", {
-               batchAttempts = #tMatchAttempts,
-               firstFew = attemptStr,
-            })
-         end)
+      -- Defensiv (mit Sortierung praktisch nicht erreichbar): wie früher
+      -- weiterblättern bzw. nach der letzten Seite sauber abbrechen.
+      if (tBatch or 0) >= 50 then
+         SkuCore.QueryCurrentPage = SkuCore.QueryCurrentPage + 1
+         SkuCore.QueryData[tQAIindex.page] = SkuCore.QueryCurrentPage
+         dprint("continue with next page")
+      else
+         SkuOptions.Voice:OutputStringBTtts(
+            L["Auktion nicht mehr an dieser Stelle, Kauf abgebrochen"],
+            true, true, 0.1, nil, nil, nil, 1)
+         _ABBuyGiveUp()
       end
-      if SkuOptions.currentMenuPosition.name == L["Warten"] then
-         SkuOptions.Voice:OutputStringBTtts("sound-notification16", false, true)--24
-      end
-      SkuCore.QueryCallback()
-      SkuCore:AuctionHouseResetQuery()
    end
 end
 
+-- ===========================================================================
+-- SECTION 9 — PRICE DATA & HISTORY
+-- O(n) per-unit price aggregation, the cross-session AuctionDBHistory fold
+-- (low/median/high), and the combined vendor/current/history price lookup.
+-- Uses Median from SECTION 4.
+-- ===========================================================================
 ---------------------------------------------------------------------------------------------------------------------------------------
 -- Build a { [itemId] = { [1]={bidPerUnit,...}, [2]={buyPerUnit,...} } } table
 -- from an auction source DB in a single O(n) pass. Separated so that the
@@ -2842,13 +4223,18 @@ function SkuCore:AuctionBuildPriceData(aSourceDB)
             local tCount = tData[tAIDIndex["count"]]
             if tCount and tCount > 0 then
                local tMinBid = 0
-               if tData[tAIDIndex["minBid"]] > 0 then
-                  tMinBid = mfloor(tData[tAIDIndex["minBid"]] / tCount)
+               -- Nil-Schutz: minBid/buyoutPrice können vom Server fehlen
+               -- (Anniversary-Eigenheit). Ohne Guard bräche der > 0-Vergleich
+               -- ("compare nil with number") den ganzen Preis-/History-Aufbau ab.
+               local tRawMinBid = tData[tAIDIndex["minBid"]]
+               if tRawMinBid and tRawMinBid > 0 then
+                  tMinBid = mfloor(tRawMinBid / tCount)
                   if tMinBid == 0 then tMinBid = 1 end
                end
                local tBuyoutPrice = 0
-               if tData[tAIDIndex["buyoutPrice"]] > 0 then
-                  tBuyoutPrice = mfloor(tData[tAIDIndex["buyoutPrice"]] / tCount)
+               local tRawBuyout = tData[tAIDIndex["buyoutPrice"]]
+               if tRawBuyout and tRawBuyout > 0 then
+                  tBuyoutPrice = mfloor(tRawBuyout / tCount)
                   if tBuyoutPrice == 0 then tBuyoutPrice = 1 end
                end
                local tBucket = tPriceData[tItemId]
@@ -2972,49 +4358,10 @@ function SkuCore:AuctionHouseGetAuctionPriceHistoryData(aItemID, aCurrentPriceDa
 
    local tFullTextSections = {}
    local tSuggestedSellPrice
-   --[[
-   local function Calculate(tSource)
-
-
-      local tSeenAmount = #tSource
-      local tLastSeen
-      local tLow
-      local tHigh
-      local tAverage
-      local tCopperSum
-
-      local tMedian = {}
-      for _, tCopper in ipairs(tSource) do
-         table.insert(tMedian, tCopper)
-      end
-      tAverage = Median(tMedian)
-
-
-      for _, tCopper in ipairs(tSource) do
-         if not tLow then
-            tLow = tCopper
-         else
-            if tCopper < tLow then
-               tLow = tCopper
-            end
-         end
-         
-         if tCopper < tAverage * 10 then
-            if not tHigh then
-               tHigh = tCopper
-            else
-               if tCopper > tHigh then
-                  tHigh = tCopper
-               end
-            end
-         else
-            --print("ignored", aItemID, SkuGetCoinText(tAverage, true), SkuGetCoinText(tCopper, true))
-         end
-      end
-
-      return tSeenAmount, tLastSeen, tLow, tHigh, tAverage
-   end
-   ]]
+   -- (Früher stand hier eine lokale Calculate()-Funktion, die aus einer Roh-
+   -- Preisliste Anzahl/Niedrig/Hoch/Durchschnitt berechnete. Sie ist entfallen:
+   -- die Preisdaten liegen jetzt als vorgerechnete [1..4]-Tupel vor und werden
+   -- unten direkt ausgelesen.)
 
    --vendor price
    local void, void, Rarity, void, void, void, void, void, void, void, copperItemPrice = GetItemInfo(aItemID)

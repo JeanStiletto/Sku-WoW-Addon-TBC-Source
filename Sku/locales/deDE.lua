@@ -6,8 +6,9 @@ Instructions for translators:
 ]]
 ---------------------------------------------------------------------------------------------------
 
-local L = LibStub("AceLocale-3.0"):NewLocale("Sku", "deDE")	
+local L = LibStub("AceLocale-3.0"):NewLocale("Sku", "deDE")
 if not L then return end
+L["%s von %s Seiten durchsucht"] = "%s von %s Seiten durchsucht"
 L[" ("] = " ("
 L[" (for 1 item)"] = " pro Stück"
 L[" (Redirected from "] = " (Weitergeleitet von "
@@ -27,12 +28,15 @@ L[" hat eine Einladung angefordert. Mit /sku invite einladen."] = " hat eine Ein
 L[" ice cream"] = " ein Eis"
 L[" invalid. canceled."] = " ungültig. abgebrochen."
 L[" kaufen? Eingabe Ja, Escape Nein."] = " kaufen? Eingabe Ja, Escape Nein."
+L["Eingabe zum Kaufen, Escape zum Abbrechen"] = "Eingabe zum Kaufen, Escape zum Abbrechen"
+L["Eingabe zum Bieten, Escape zum Abbrechen"] = "Eingabe zum Bieten, Escape zum Abbrechen"
 L[" Level "] = " Level "
 L[" mal "] = " mal "
 L[" Minuten"] = " Minuten"
 L[" Nur Kauf "] = " Nur Kauf "
 L[" ok "] = " ok "
 L[" Prozent ("] = " Prozent ("
+L[" Prozent"] = " Prozent"
 L[" rot "] = " rot "
 L[" Sekunden"] = " Sekunden"
 L[" stück wirklich "] = " stück wirklich "
@@ -150,7 +154,9 @@ L["Abgabe"] = "Abgabe"
 L["abgebrochen Nicht geboten"] = "abgebrochen Nicht geboten"
 L["Bestätigung veraltet, Kauf abgebrochen"] = "Bestätigung veraltet, Kauf abgebrochen"
 L["Auktion nicht mehr an dieser Stelle, Kauf abgebrochen"] = "Auktion nicht mehr an dieser Stelle, Kauf abgebrochen"
+L["Auktion vergriffen"] = "Auktion vergriffen"
 L["Server hat den Kauf nicht bestätigt, bitte erneut versuchen"] = "Server hat den Kauf nicht bestätigt, bitte erneut versuchen"
+L["Liste lädt noch, bitte gleich erneut Eingabe zum Kaufen"] = "Liste lädt noch, bitte gleich erneut Eingabe zum Kaufen"
 L["Scan noch nicht möglich, bitte kurz warten"] = "Scan noch nicht möglich, bitte kurz warten"
 L["Abgeschlossen"] = "Abgeschlossen"
 L["Ablehnen"] = "Ablehnen"--verb
@@ -1633,6 +1639,7 @@ L["Nicht möglich, volle Abfrage läuft"] = "Nicht möglich, volle Abfrage läuf
 L["nicht sichtbar"] = "nicht sichtbar"
 L["nicht umbenannt"] = "nicht umbenannt"
 L["Nicht verkaufbar"] = "Nicht verkaufbar"
+L["Einstellen fehlgeschlagen"] = "Einstellen fehlgeschlagen, nichts eingestellt"
 L["Nichts"] = "Nichts"
 L["nichts"] = "nichts"
 L["Night Elf"] = "Nachtelf"
