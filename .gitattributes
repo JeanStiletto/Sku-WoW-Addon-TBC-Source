@@ -1,0 +1,9 @@
+# Treat media and font assets as binary (no line-ending conversion, no diff)
+*.mp3 binary
+*.ogg binary
+*.wav binary
+*.tga binary
+*.blp binary
+*.ttf binary
+*.png binary
+*.xlsx binary

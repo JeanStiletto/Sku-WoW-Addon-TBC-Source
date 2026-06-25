@@ -1,0 +1,9 @@
+# Internal preparation note (not part of the public repo)
+00 Hinweis - Repo-Vorbereitung.txt
+
+# OS and editor leftovers
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
